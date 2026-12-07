@@ -1,0 +1,14 @@
+# เฉพาะ toolchain windows-gnu (MSVC ไม่ได้รับผลกระทบ) — ดู CLAUDE.md → "Toolchain (windows-gnu)"
+#
+# ปัญหา: crate รุ่นใหม่ (windows-sys/getrandom) ใช้ raw-dylib ซึ่งบน windows-gnu ต้องมี `dlltool`
+#   - dlltool ที่ rustup แถมมาใช้ไม่ได้ถ้าไม่มี `as` (GNU assembler)
+#   - ใช้ llvm-dlltool แทนได้ แต่ GNU ld จะลิงก์ import library แบบ LLVM ผิด (IAT ไม่ถูกเติม → crash ตอนเรียก)
+# ทางแก้: สร้าง import lib ด้วย llvm-dlltool และลิงก์ด้วย rust-lld (มากับ rustup) แทน GNU ld
+# ติดตั้ง llvm-dlltool ครั้งเดียว: powershell -File scripts/setup-windows-gnu.ps1
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = [
+    "-C", "linker-flavor=ld.lld",
+    "-C", "link-self-contained=yes",
+    "-C", "dlltool=llvm-dlltool.exe",
+]
