@@ -4,7 +4,7 @@
 
 // ===================== ค่าคงที่ที่ปรับจูนได้ =====================
 const CFG = {
-  PROTOCOL: 1,
+  PROTOCOL: 2,
   // ท่าทาง
   TAP_MAX_MOVE_PX: 10,        // ขยับรวมน้อยกว่านี้ = แตะ
   TAP_MAX_MS: 250,            // นิ้วแตะจอไม่เกินนี้ = แตะ
@@ -22,8 +22,14 @@ const CFG = {
   RECONNECT_MAX_MS: 3000,
   RECONNECT_JITTER: 0.3,      // ±30%
   VIBRATE_MS: 8,
+  // คีย์บอร์ด
+  KEY_REPEAT_DELAY_MS: 400,   // กดปุ่ม toolbar ค้าง (ลูกศร/Backspace/Del) → เริ่ม repeat หลังเท่านี้
+  KEY_REPEAT_INTERVAL_MS: 50,
+  MOD_DOUBLE_TAP_MS: 350,     // แตะ modifier ซ้ำภายในเวลานี้ = ล็อก
+  MOD_LONG_PRESS_MS: 500,     // กด modifier ค้างนานเท่านี้ = ล็อก
+  LIVE_IDLE_RESET_MS: 3000,   // โหมดพิมพ์สด: ว่างนานเท่านี้ → ล้างช่องพิมพ์ (เมื่อไม่ได้ composing)
   I16_MAX: 32767,
-  DEFAULT_SETTINGS: { sensitivity: 1.6, scrollSpeed: 1.5, naturalScroll: true, tapToDrag: true, audioLatency: 'normal' },
+  DEFAULT_SETTINGS: { sensitivity: 1.6, scrollSpeed: 1.5, naturalScroll: true, tapToDrag: true, audioLatency: 'normal', kbdMode: 'live', kbdEnterAfter: false },
   STORAGE: { token: 'qt.token', deviceId: 'qt.deviceId', pcName: 'qt.pcName', settings: 'qt.settings', hintSeen: 'qt.hintSeen' },
 };
 
@@ -70,6 +76,22 @@ const STRINGS = {
     latency_normal: 'ปกติ ({ms} ms)',
     latency_stable: 'เสถียร ({ms} ms)',
     audioIosHint: 'iPhone: ถ้าไม่มีเสียง ให้ปิดสวิตช์ปิดเสียง (silent) ด้านข้างเครื่อง และเพิ่มระดับเสียง',
+    kbdOpen: 'เปิดคีย์บอร์ด',
+    kbdClose: 'ปิดคีย์บอร์ด',
+    modeLive: 'พิมพ์สด',
+    modeSend: 'พิมพ์แล้วส่ง',
+    send: 'ส่ง',
+    enterAfter: 'กด Enter หลังส่ง',
+    composePlaceholder: 'พิมพ์ข้อความ แล้วกด "ส่ง"',
+    previewEmpty: 'ตัวอักษรที่พิมพ์จะขึ้นบน PC ทันที',
+    kbdOffline: 'ไม่ได้เชื่อมต่อ — ตัวอักษรที่พิมพ์ถูกทิ้ง',
+    composeOffline: 'ยังไม่ได้เชื่อมต่อ — ข้อความยังอยู่ในช่อง',
+    composeSent: 'ส่งแล้ว',
+    keyCopy: 'คัดลอก',
+    keyPaste: 'วาง',
+    keyCut: 'ตัด',
+    keyUndo: 'ย้อนกลับ',
+    keySelectAll: 'เลือกทั้งหมด',
   },
   en: {
     pairTitle: 'Connect to PC',
@@ -107,6 +129,22 @@ const STRINGS = {
     latency_normal: 'Normal ({ms} ms)',
     latency_stable: 'Stable ({ms} ms)',
     audioIosHint: 'iPhone: if there is no sound, turn off the silent switch on the side and raise the volume',
+    kbdOpen: 'Open keyboard',
+    kbdClose: 'Close keyboard',
+    modeLive: 'Live typing',
+    modeSend: 'Type & send',
+    send: 'Send',
+    enterAfter: 'Press Enter after sending',
+    composePlaceholder: 'Type, then press "Send"',
+    previewEmpty: 'What you type appears on the PC right away',
+    kbdOffline: 'Not connected — typed characters were dropped',
+    composeOffline: 'Not connected — your text is kept in the box',
+    composeSent: 'Sent',
+    keyCopy: 'Copy',
+    keyPaste: 'Paste',
+    keyCut: 'Cut',
+    keyUndo: 'Undo',
+    keySelectAll: 'Select all',
   },
 };
 const LANG = 'th';
@@ -132,6 +170,7 @@ function loadSettings() {
   s.sensitivity = clamp(s.sensitivity, 0.5, 5);
   s.scrollSpeed = clamp(s.scrollSpeed, 0.5, 5);
   if (!['low', 'normal', 'stable'].includes(s.audioLatency)) s.audioLatency = CFG.DEFAULT_SETTINGS.audioLatency;
+  if (!['live', 'send'].includes(s.kbdMode)) s.kbdMode = CFG.DEFAULT_SETTINGS.kbdMode;
   return s;
 }
 
@@ -224,6 +263,7 @@ function dropConnection() {
   }
   gestures.resetAll(false);
   buttons.resetAll(false);
+  kbd.releaseMods(false); // server ปล่อยปุ่มที่ค้างให้เองเมื่อ connection ปิด
   updateStatus();
 }
 
@@ -478,6 +518,8 @@ const buttons = {
   init(elems) {
     for (const el of elems) {
       const btn = Number(el.dataset.btn);
+      // touchstart preventDefault: แตะปุ่มตอนคีย์บอร์ดเปิดอยู่ต้องไม่ทำให้ช่องพิมพ์ blur (pointer event ยังมาตามปกติ)
+      el.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
       el.addEventListener('pointerdown', (e) => {
         e.preventDefault();
         try { el.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
@@ -561,6 +603,7 @@ function showPair(message, isInfo) {
 
 function unpair(message) {
   PcAudio.stop();
+  kbd.close();
   app.token = null;
   store.del(CFG.STORAGE.token);
   store.del(CFG.STORAGE.deviceId);
@@ -705,6 +748,403 @@ function initAudio() {
   $('audio-ios-hint').hidden = !isIOS;
 }
 
+// ===================== คีย์บอร์ด (logic ที่ไม่แตะ DOM อยู่ใน web/kbd-core.js) =====================
+const KC = KbdCore;
+const kbd = {
+  open: false,
+  switching: false,           // กำลังย้าย focus ระหว่างช่องพิมพ์ (ไม่ใช่การปิด)
+  typer: new KC.LiveTyper(),
+  composing: false,
+  idleTimer: 0,
+  preview: '',
+  mods: { ctrl: 'off', shift: 'off', alt: 'off', win: 'off' }, // off | once | locked
+  modTapAt: {},
+  modEls: {},
+  els: {},
+
+  init() {
+    const e = this.els = {
+      btn: $('kbd-btn'), panel: $('kbd-panel'), live: $('kbd-live'), compose: $('kbd-compose'),
+      composeRow: $('kbd-compose-row'), preview: $('kbd-preview'), mode: $('kbd-mode'),
+      toolbar: $('kbd-toolbar'), send: $('kbd-send'), enterAfter: $('kbd-enter-after'),
+    };
+    e.live.value = this.typer.value;
+    e.compose.placeholder = t('composePlaceholder');
+    e.enterAfter.checked = app.settings.kbdEnterAfter;
+    e.enterAfter.addEventListener('change', () => {
+      app.settings.kbdEnterAfter = e.enterAfter.checked;
+      saveSettings();
+    });
+    this.buildToolbar();
+    this.renderMode();
+    this.renderPreview();
+
+    // ⌨: focus() ต้องเกิดใน handler ของการแตะแบบ synchronous (iOS) — ใช้ touchend
+    // และ preventDefault ไม่ให้การแตะไปทำให้ช่องพิมพ์ blur ก่อน
+    tapHandler(e.btn, () => (this.open ? this.close() : this.show()));
+    tapHandler(e.mode, () => this.toggleMode());
+    tapHandler(e.send, () => this.sendCompose());
+
+    for (const el of [e.live, e.compose]) {
+      el.addEventListener('blur', () => {
+        // ผู้ใช้ปิดคีย์บอร์ดเอง (ปุ่ม Back / ปัดลง) → สถานะในหน้าเว็บต้องตรงกัน
+        if (this.open && !this.switching) this.close();
+      });
+    }
+
+    // ---- โหมดพิมพ์สด ----
+    e.live.addEventListener('compositionstart', () => { this.composing = true; });
+    e.live.addEventListener('compositionend', () => {
+      this.composing = false;
+      const r = this.typer.afterComposition();
+      if (r !== null) this.setLive(r);
+    });
+    e.live.addEventListener('beforeinput', (ev) => {
+      if (ev.inputType === 'insertLineBreak' || ev.inputType === 'insertParagraph') {
+        ev.preventDefault();
+        this.tapKey(KC.HID.ENTER);
+        if (!this.composing) this.setLive(this.typer.reset());
+      }
+    });
+    e.live.addEventListener('input', (ev) => this.onLiveInput(ev));
+    e.live.addEventListener('keydown', (ev) => this.onHardwareKey(ev));
+    // caret อยู่ท้ายเสมอ (ไม่งั้นการเทียบข้อความผิด)
+    const toEnd = () => {
+      const n = e.live.value.length;
+      if (e.live.selectionStart !== n || e.live.selectionEnd !== n) {
+        try { e.live.setSelectionRange(n, n); } catch (_) { /* ignore */ }
+      }
+    };
+    e.live.addEventListener('select', toEnd);
+    e.live.addEventListener('click', toEnd);
+    document.addEventListener('selectionchange', () => { if (document.activeElement === e.live && !this.composing) toEnd(); });
+
+    // visualViewport: iOS ไม่ resize หน้าเมื่อคีย์บอร์ดขึ้น → จัดความสูง/ตำแหน่งเอง
+    const vv = window.visualViewport;
+    if (vv) {
+      const fit = () => {
+        document.documentElement.style.setProperty('--app-h', vv.height + 'px');
+        document.documentElement.style.setProperty('--app-top', vv.offsetTop + 'px');
+      };
+      vv.addEventListener('resize', fit);
+      vv.addEventListener('scroll', fit);
+      fit();
+    }
+    window.addEventListener('scroll', () => { if (window.scrollY) window.scrollTo(0, 0); });
+  },
+
+  field() { return app.settings.kbdMode === 'send' ? this.els.compose : this.els.live; },
+
+  show() {
+    this.open = true;
+    document.body.classList.add('kbd-open');
+    this.els.panel.hidden = false;
+    this.els.btn.classList.add('on');
+    this.els.btn.setAttribute('aria-pressed', 'true');
+    this.els.btn.setAttribute('aria-label', t('kbdClose'));
+    hideHint();
+    const f = this.field();
+    try { f.focus({ preventScroll: true }); } catch (_) { f.focus(); }
+    if (f === this.els.live) this.setLive(this.typer.reset());
+  },
+
+  close() {
+    if (!this.open) return;
+    this.open = false;
+    this.flushIdle();
+    document.body.classList.remove('kbd-open');
+    this.els.panel.hidden = true;
+    this.els.btn.classList.remove('on');
+    this.els.btn.setAttribute('aria-pressed', 'false');
+    this.els.btn.setAttribute('aria-label', t('kbdOpen'));
+    const a = document.activeElement;
+    if (a === this.els.live || a === this.els.compose) a.blur();
+    this.releaseMods(true);
+  },
+
+  toggleMode() {
+    app.settings.kbdMode = app.settings.kbdMode === 'send' ? 'live' : 'send';
+    saveSettings();
+    this.renderMode();
+    if (this.open) {
+      // ย้าย focus ในการแตะเดียวกัน คีย์บอร์ดมือถือจึงไม่ปิด
+      this.switching = true;
+      const f = this.field();
+      try { f.focus({ preventScroll: true }); } catch (_) { f.focus(); }
+      this.switching = false;
+      if (f === this.els.live) this.setLive(this.typer.reset());
+    }
+  },
+
+  renderMode() {
+    const send = app.settings.kbdMode === 'send';
+    this.els.mode.textContent = t(send ? 'modeSend' : 'modeLive');
+    this.els.composeRow.hidden = !send;
+    this.els.preview.hidden = send;
+    this.els.live.disabled = send; // กัน focus หลงไปช่องที่ไม่ได้ใช้
+  },
+
+  setLive(value) {
+    const el = this.els.live;
+    if (el.value !== value) el.value = value;
+    const n = value.length;
+    try { el.setSelectionRange(n, n); } catch (_) { /* ignore */ }
+  },
+
+  renderPreview(warnKey) {
+    const p = this.els.preview;
+    if (warnKey) {
+      p.textContent = t(warnKey);
+      p.classList.add('warn');
+    } else {
+      p.textContent = this.preview || t('previewEmpty');
+      p.classList.remove('warn');
+    }
+  },
+
+  flushIdle() {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = 0;
+  },
+
+  onLiveInput(ev) {
+    const composing = this.composing || !!ev.isComposing;
+    const r = this.typer.onInput(this.els.live.value, composing);
+    this.applyDiff(r.backspaces, r.insert);
+    if (r.reset !== null) this.setLive(r.reset);
+    // ว่าง 3 วินาที → ล้างช่อง (ไม่ระหว่าง composing)
+    this.flushIdle();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = 0;
+      if (!this.composing && this.typer.typed()) this.setLive(this.typer.reset());
+    }, CFG.LIVE_IDLE_RESET_MS);
+  },
+
+  /// ส่งผลต่างของช่องพิมพ์ไป PC: Backspace × n แล้วข้อความใหม่
+  applyDiff(backspaces, insert) {
+    if (!backspaces && !insert) return;
+    if (!conn.connected) { this.renderPreview('kbdOffline'); return; } // พิมพ์สด: ทิ้ง ไม่เข้าคิว
+    for (let i = 0; i < backspaces; i++) sendRaw(KC.encodeKeyTap(0, KC.HID.BACKSPACE));
+    if (insert) {
+      if (this.anyMod()) {
+        // มี modifier → ส่งเป็นปุ่มจริง (Ctrl+C) ไม่ใช่ข้อความ — ไม่สนตัวพิมพ์ใหญ่ และแปลงอักษรไทยตามผังเกษมณี
+        // modifier แบบครั้งเดียวใช้กับตัวแรกตัวเดียว ที่เหลือ (ถ้าไม่มีตัวล็อก) ส่งเป็นข้อความตามปกติ
+        const chars = Array.from(insert);
+        while (chars.length && this.anyMod()) {
+          const ch = chars.shift();
+          const hid = KC.charToHid(ch);
+          if (hid !== null) sendRaw(KC.encodeKeyTap(this.onceBits(), hid));
+          else sendRaw(KC.encodeText(ch));
+          this.consumeOnce();
+        }
+        for (const part of KC.splitUtf8(chars.join(''))) sendRaw(KC.encodeText(part));
+        this.preview = KC.applyPreview(this.preview, backspaces, '');
+        this.renderPreview();
+        return;
+      }
+      for (const part of KC.splitUtf8(insert)) sendRaw(KC.encodeText(part));
+    }
+    this.preview = KC.applyPreview(this.preview, backspaces, insert);
+    this.renderPreview();
+  },
+
+  /// คีย์บอร์ดจริง (Bluetooth): ปุ่มพิเศษที่มีค่า key จริง และปุ่มลัดที่กดพร้อม Ctrl/Alt/Meta
+  onHardwareKey(ev) {
+    if (ev.isComposing || ev.key === 'Unidentified' || ev.keyCode === 229) return;
+    const evMods = KC.modsByte({ ctrl: ev.ctrlKey, shift: ev.shiftKey, alt: ev.altKey, win: ev.metaKey });
+    let hid = KC.keyNameToHid(ev.key);
+    if (hid === null && (ev.ctrlKey || ev.altKey || ev.metaKey) && ev.key.length === 1) hid = KC.charToHid(ev.key);
+    if (hid === null) return;
+    ev.preventDefault();
+    if (!conn.connected) { this.renderPreview('kbdOffline'); return; }
+    sendRaw(KC.encodeKeyTap(evMods | this.onceBits(), hid));
+    this.consumeOnce();
+  },
+
+  /// กดปุ่มหนึ่งครั้ง (พร้อม modifier แบบครั้งเดียวที่เลือกไว้)
+  tapKey(hid, extraMods) {
+    if (!conn.connected) { this.renderPreview('kbdOffline'); return; }
+    sendRaw(KC.encodeKeyTap((extraMods || 0) | this.onceBits(), hid));
+    this.consumeOnce();
+  },
+
+  // ---------- โหมดพิมพ์แล้วส่ง ----------
+  sendCompose() {
+    const el = this.els.compose;
+    const text = el.value.replace(/\r\n?/g, '\n');
+    if (!text) return;
+    if (!conn.connected) { this.composeNote('composeOffline'); return; } // เก็บข้อความไว้
+    let ok = true;
+    for (const part of KC.splitUtf8(text)) ok = sendRaw(KC.encodeText(part)) && ok;
+    if (ok && app.settings.kbdEnterAfter) ok = sendRaw(KC.encodeKeyTap(0, KC.HID.ENTER)) && ok;
+    if (ok && conn.connected) {
+      el.value = ''; // ล้างเฉพาะเมื่อส่งสำเร็จ
+      this.composeNote('composeSent');
+    } else {
+      this.composeNote('composeOffline');
+    }
+    vibrate();
+  },
+
+  composeNote(key) {
+    const el = this.els.compose;
+    el.placeholder = t(key);
+    clearTimeout(this.noteTimer);
+    this.noteTimer = setTimeout(() => { el.placeholder = t('composePlaceholder'); }, 2500);
+    if (key === 'composeOffline') { el.classList.add('warn'); setTimeout(() => el.classList.remove('warn'), 2500); }
+  },
+
+  // ---------- modifier แบบ sticky ----------
+  anyMod() { return Object.values(this.mods).some((m) => m !== 'off'); },
+  onceBits() {
+    const m = this.mods;
+    return KC.modsByte({ ctrl: m.ctrl === 'once', shift: m.shift === 'once', alt: m.alt === 'once', win: m.win === 'once' });
+  },
+  consumeOnce() {
+    let changed = false;
+    for (const k of Object.keys(this.mods)) if (this.mods[k] === 'once') { this.mods[k] = 'off'; changed = true; }
+    if (changed) this.renderMods();
+  },
+  setMod(name, state) {
+    const bit = KC.MOD[name.toUpperCase()];
+    const prev = this.mods[name];
+    if (prev === state) return;
+    if (prev === 'locked' && conn.connected) sendRaw(KC.encodeKey(KC.MOD_HID[bit], false));
+    if (state === 'locked') {
+      if (!conn.connected) state = 'off';
+      else sendRaw(KC.encodeKey(KC.MOD_HID[bit], true));
+    }
+    this.mods[name] = state;
+    this.renderMods();
+  },
+  /// แตะ: ปิด → ครั้งเดียว; ครั้งเดียว + แตะซ้ำเร็ว → ล็อก; ครั้งเดียว (ช้า) / ล็อก → ปิด
+  tapMod(name) {
+    const now = performance.now();
+    const st = this.mods[name];
+    if (st === 'off') this.setMod(name, 'once');
+    else if (st === 'once' && now - (this.modTapAt[name] || 0) < CFG.MOD_DOUBLE_TAP_MS) this.setMod(name, 'locked');
+    else this.setMod(name, 'off');
+    this.modTapAt[name] = now;
+  },
+  /// ปล่อย modifier ทั้งหมด (`notify` = ส่งปล่อยปุ่มที่ล็อกไป server)
+  releaseMods(notify) {
+    for (const k of Object.keys(this.mods)) {
+      if (this.mods[k] === 'locked' && notify && conn.connected) sendRaw(KC.encodeKey(KC.MOD_HID[KC.MOD[k.toUpperCase()]], false));
+      this.mods[k] = 'off';
+    }
+    if (this.modEls.ctrl) this.renderMods();
+  },
+  renderMods() {
+    for (const [k, el] of Object.entries(this.modEls)) {
+      el.classList.toggle('once', this.mods[k] === 'once');
+      el.classList.toggle('locked', this.mods[k] === 'locked');
+      el.setAttribute('aria-pressed', this.mods[k] === 'off' ? 'false' : 'true');
+    }
+  },
+
+  // ---------- toolbar ----------
+  buildToolbar() {
+    const H = KC.HID, CTRL = KC.MOD.CTRL;
+    const groups = [
+      [{ label: 'Esc', hid: H.ESCAPE }, { label: 'Tab', hid: H.TAB },
+        { label: 'Ctrl', mod: 'ctrl' }, { label: 'Alt', mod: 'alt' }, { label: 'Shift', mod: 'shift' }, { label: 'Win', mod: 'win' }],
+      [{ label: '←', hid: H.LEFT, repeat: true }, { label: '↑', hid: H.UP, repeat: true },
+        { label: '↓', hid: H.DOWN, repeat: true }, { label: '→', hid: H.RIGHT, repeat: true }],
+      [{ label: '⌫', hid: H.BACKSPACE, repeat: true }, { label: 'Del', hid: H.DELETE, repeat: true },
+        { label: 'Home', hid: H.HOME }, { label: 'End', hid: H.END },
+        { label: 'PgUp', hid: H.PAGEUP }, { label: 'PgDn', hid: H.PAGEDOWN }],
+      [{ i18n: 'keyCopy', hid: 0x06, mods: CTRL }, { i18n: 'keyPaste', hid: 0x19, mods: CTRL },
+        { i18n: 'keyCut', hid: 0x1B, mods: CTRL }, { i18n: 'keyUndo', hid: 0x1D, mods: CTRL },
+        { i18n: 'keySelectAll', hid: 0x04, mods: CTRL }],
+      Array.from({ length: 12 }, (_, i) => ({ label: 'F' + (i + 1), hid: H.F1 + i })),
+    ];
+    const bar = this.els.toolbar;
+    groups.forEach((keys, gi) => {
+      if (gi) { const sep = document.createElement('span'); sep.className = 'kbd-sep'; bar.appendChild(sep); }
+      for (const k of keys) bar.appendChild(this.makeKey(k));
+    });
+  },
+
+  makeKey(k) {
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'kbd-key';
+    el.textContent = k.i18n ? t(k.i18n) : k.label;
+    if (k.mod) { this.modEls[k.mod] = el; el.setAttribute('aria-pressed', 'false'); }
+    let repeatTimer = 0, longTimer = 0, startX = 0, active = false, longDone = false;
+    const stop = () => {
+      clearTimeout(repeatTimer); clearInterval(repeatTimer); clearTimeout(longTimer);
+      repeatTimer = longTimer = 0;
+      active = false;
+      el.classList.remove('down');
+    };
+    const press = () => (k.mod ? null : this.tapKey(k.hid, k.mods));
+    // touchstart: preventDefault ไม่ให้ช่องพิมพ์ blur (คีย์บอร์ดมือถือจะปิด) — แต่ toolbar ยังเลื่อนซ้ายขวาได้
+    // เพราะเราเลื่อนเองจาก touchmove
+    el.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      const tch = e.changedTouches[0];
+      startX = tch.clientX;
+      active = true;
+      longDone = false;
+      el.classList.add('down');
+      vibrate();
+      if (k.mod) {
+        longTimer = setTimeout(() => { longTimer = 0; longDone = true; this.setMod(k.mod, 'locked'); this.modTapAt[k.mod] = 0; }, CFG.MOD_LONG_PRESS_MS);
+        return;
+      }
+      press();
+      if (k.repeat) {
+        repeatTimer = setTimeout(() => {
+          repeatTimer = setInterval(() => { if (active) press(); }, CFG.KEY_REPEAT_INTERVAL_MS);
+        }, CFG.KEY_REPEAT_DELAY_MS);
+      }
+    }, { passive: false });
+    el.addEventListener('touchmove', (e) => {
+      e.preventDefault();
+      const tch = e.changedTouches[0];
+      const dx = tch.clientX - startX;
+      if (Math.abs(dx) > 8) { // กลายเป็นการเลื่อน toolbar → ยกเลิกการกด/repeat
+        this.els.toolbar.scrollLeft -= dx;
+        startX = tch.clientX;
+        if (active && !k.mod) stop(); else if (k.mod) { clearTimeout(longTimer); longTimer = 0; active = false; el.classList.remove('down'); }
+      }
+    }, { passive: false });
+    el.addEventListener('touchend', (e) => {
+      e.preventDefault();
+      if (k.mod && active && !longDone) this.tapMod(k.mod);
+      stop();
+    }, { passive: false });
+    el.addEventListener('touchcancel', stop);
+    // เมาส์ (ทดสอบบน PC)
+    el.addEventListener('mousedown', (e) => { e.preventDefault(); });
+    el.addEventListener('click', (e) => {
+      if (e.detail === 0 || e.sourceCapabilities?.firesTouchEvents) return;
+      if (k.mod) this.tapMod(k.mod); else press();
+    });
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+    return el;
+  },
+};
+
+/// ปุ่มที่ต้องไม่ทำให้ช่องพิมพ์ blur: ทำงานตอน touchend (ยังนับเป็น user gesture สำหรับ focus() บน iOS)
+function tapHandler(el, fn) {
+  let touched = false;
+  el.addEventListener('touchstart', (e) => { e.preventDefault(); touched = true; }, { passive: false });
+  el.addEventListener('touchend', (e) => {
+    e.preventDefault();
+    if (!touched) return;
+    touched = false;
+    vibrate();
+    fn();
+  }, { passive: false });
+  el.addEventListener('touchcancel', () => { touched = false; });
+  el.addEventListener('mousedown', (e) => e.preventDefault());
+  el.addEventListener('click', (e) => { if (!e.sourceCapabilities?.firesTouchEvents) fn(); });
+}
+
+function saveSettings() { store.set(CFG.STORAGE.settings, JSON.stringify(app.settings)); }
+
 // ===================== lifecycle =====================
 function initLifecycle() {
   document.addEventListener('visibilitychange', () => {
@@ -714,11 +1154,12 @@ function initLifecycle() {
       // ไปเบื้องหลัง: ปล่อยปุ่มที่ค้างก่อน (server จะปล่อยให้อีกชั้นเมื่อหลุด)
       gestures.resetAll(true);
       buttons.resetAll(true);
+      kbd.releaseMods(true);
     }
   });
   window.addEventListener('online', reconnectNow);
   window.addEventListener('pageshow', (e) => { if (e.persisted) reconnectNow(); });
-  window.addEventListener('blur', () => { gestures.resetAll(true); buttons.resetAll(true); });
+  window.addEventListener('blur', () => { gestures.resetAll(true); buttons.resetAll(true); kbd.releaseMods(true); });
   // กัน gesture ของ iOS (pinch zoom) ที่หลุดมาจาก touch-action
   document.addEventListener('gesturestart', (e) => e.preventDefault());
 }
@@ -741,6 +1182,7 @@ function main() {
   initPairView();
   initSettings();
   initAudio();
+  kbd.init();
   gestures.init($('pad'));
   buttons.init([$('btn-left'), $('btn-right')]);
   initLifecycle();

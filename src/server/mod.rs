@@ -12,6 +12,7 @@ pub mod ws;
 use crate::audio::{AudioHub, default_source};
 use crate::control::AppCommand;
 use crate::input::InputBackend;
+use crate::input::worker::InputQueue;
 use crate::state::{AppState, ServerStatus};
 use crate::{netinfo, pairing};
 use axum::Router;
@@ -35,7 +36,8 @@ pub type CommandFn = Arc<dyn Fn(AppCommand) + Send + Sync>;
 #[derive(Clone)]
 pub struct ServerCtx {
     pub state: Arc<AppState>,
-    pub input: Arc<dyn InputBackend>,
+    /// คิวของ input worker (thread เดียว เรียง input ทุก connection ตามลำดับ)
+    pub input: InputQueue,
     /// secret ของ local control API (สุ่มใหม่ทุกครั้งที่รัน)
     pub control_secret: Arc<str>,
     pub commands: CommandFn,
@@ -44,11 +46,11 @@ pub struct ServerCtx {
 }
 
 impl ServerCtx {
-    /// secret สุ่มใหม่, คำสั่งถูกทิ้ง (ตั้งเองด้วย [`ServerCtx::with_commands`])
+    /// เริ่ม input worker ของ `input`; secret สุ่มใหม่, คำสั่งถูกทิ้ง (ตั้งเองด้วย [`ServerCtx::with_commands`])
     pub fn new(state: Arc<AppState>, input: Arc<dyn InputBackend>) -> Self {
         Self {
             state,
-            input,
+            input: InputQueue::spawn(input),
             control_secret: pairing::new_token().unwrap_or_default().into(),
             commands: Arc::new(|_| {}),
             audio: AudioHub::new(default_source()),
@@ -88,6 +90,7 @@ pub fn router(ctx: ServerCtx) -> Router {
         .route("/ws", get(ws::handler))
         .route("/audio", get(self::audio::handler))
         .route("/audio.js", get(http::audio_js))
+        .route("/kbd-core.js", get(http::kbd_core_js))
         .merge(local_router(&ctx))
         .layer(middleware::from_fn_with_state(ctx.clone(), ip_filter))
         .with_state(ctx)

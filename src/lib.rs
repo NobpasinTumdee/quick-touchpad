@@ -11,6 +11,7 @@ pub mod elevation;
 pub mod gui;
 pub mod i18n;
 pub mod input;
+pub mod keys;
 pub mod netinfo;
 pub mod pairing;
 pub mod protocol;

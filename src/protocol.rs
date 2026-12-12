@@ -8,8 +8,9 @@
 //! - payload ยาวกว่าที่กำหนด → อ่านเฉพาะส่วนที่รู้จัก ส่วนเกินทิ้ง (เผื่อเวอร์ชันหน้าต่อท้าย field ใหม่)
 //! - ตัวเลขทุกตัวถูก clamp ตาม `config`
 
-use crate::config::{MAX_MOVE_DELTA, MAX_SCROLL_DELTA};
+use crate::config::{MAX_MOVE_DELTA, MAX_SCROLL_DELTA, TEXT_MAX_BYTES};
 use crate::input::MouseButton;
+use crate::keys::{self, modbits};
 
 /// type byte ของแต่ละข้อความ
 pub mod msg_type {
@@ -25,11 +26,17 @@ pub mod msg_type {
     pub const PING: u8 = 0x09;
     /// S→C pong
     pub const PONG: u8 = 0x0A;
-    // จองไว้: 0x10–0x1F คีย์บอร์ด, 0x20–0x2F media/ระบบ, 0x30+ สำรอง
+    /// C→S `len:u16, utf8[len]` พิมพ์ข้อความ (≤ 512 ไบต์)
+    pub const TEXT: u8 = 0x10;
+    /// C→S `hid:u8, down:u8` กด/ปล่อยปุ่มค้าง
+    pub const KEY: u8 = 0x11;
+    /// C→S `mods:u8, hid:u8` กดปุ่มหนึ่งครั้งพร้อม modifier (atomic)
+    pub const KEY_TAP: u8 = 0x12;
+    // จองไว้: 0x13–0x1F คีย์บอร์ด, 0x20–0x2F media/ระบบ, 0x30+ สำรอง
 }
 
 /// ข้อความจาก client ที่ parse แล้ว (ค่าถูก clamp แล้ว)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientMsg {
     Move {
         dx: i32,
@@ -48,6 +55,18 @@ pub enum ClientMsg {
         dy: i32,
     },
     Ping,
+    /// พิมพ์ข้อความ (UTF-8 ถูกต้อง, ไม่ว่าง, ≤ [`TEXT_MAX_BYTES`])
+    Text(String),
+    /// กด/ปล่อยปุ่มค้าง (HID ที่รองรับเท่านั้น)
+    Key {
+        hid: u8,
+        down: bool,
+    },
+    /// กดปุ่มหนึ่งครั้งพร้อม modifier ([`modbits`], bit ที่ไม่รู้จักถูกตัด)
+    KeyTap {
+        mods: u8,
+        hid: u8,
+    },
 }
 
 /// แปลง byte ของปุ่ม (0=ซ้าย 1=ขวา 2=กลาง) → [`MouseButton`]
@@ -99,6 +118,25 @@ pub fn parse(buf: &[u8]) -> Option<ClientMsg> {
             dy: clamp(read_i16(buf, 3)?, MAX_SCROLL_DELTA),
         }),
         msg_type::PING => Some(ClientMsg::Ping),
+        msg_type::TEXT => {
+            let len = usize::from(u16::from_le_bytes([*buf.get(1)?, *buf.get(2)?]));
+            if len == 0 || len > TEXT_MAX_BYTES {
+                return None;
+            }
+            let bytes = buf.get(3..3 + len)?;
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some(ClientMsg::Text(text.to_owned()))
+        }
+        msg_type::KEY => {
+            let hid = *buf.get(1)?;
+            let down = *buf.get(2)? != 0;
+            keys::is_supported(hid).then_some(ClientMsg::Key { hid, down })
+        }
+        msg_type::KEY_TAP => {
+            let mods = *buf.get(1)? & modbits::ALL;
+            let hid = *buf.get(2)?;
+            keys::is_supported(hid).then_some(ClientMsg::KeyTap { mods, hid })
+        }
         _ => None,
     }
 }
@@ -128,6 +166,19 @@ pub fn encode(msg: &ClientMsg) -> Vec<u8> {
             v
         }
         ClientMsg::Ping => vec![msg_type::PING],
+        ClientMsg::Text(ref text) => {
+            // ตัดที่ขอบ code point ไม่ให้เกิน TEXT_MAX_BYTES
+            let mut end = text.len().min(TEXT_MAX_BYTES);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut v = vec![msg_type::TEXT];
+            v.extend_from_slice(&(end as u16).to_le_bytes());
+            v.extend_from_slice(&text.as_bytes()[..end]);
+            v
+        }
+        ClientMsg::Key { hid, down } => vec![msg_type::KEY, hid, u8::from(down)],
+        ClientMsg::KeyTap { mods, hid } => vec![msg_type::KEY_TAP, mods, hid],
     }
 }
 
@@ -194,6 +245,15 @@ mod tests {
             },
             ClientMsg::Scroll { dx: 0, dy: -360 },
             ClientMsg::Ping,
+            ClientMsg::Text("สวัสดี 😀\nok".into()),
+            ClientMsg::Key {
+                hid: keys::LEFT_ALT,
+                down: true,
+            },
+            ClientMsg::KeyTap {
+                mods: modbits::CTRL | modbits::SHIFT,
+                hid: keys::ESCAPE,
+            },
         ];
         for m in msgs {
             assert_eq!(parse(&encode(&m)), Some(m));
@@ -223,7 +283,7 @@ mod tests {
 
     #[test]
     fn unknown_type_and_bad_button_are_ignored() {
-        for ty in [0x00, 0x05, 0x0A, 0x10, 0x1F, 0x20, 0x30, 0xFF] {
+        for ty in [0x00, 0x05, 0x0A, 0x13, 0x1F, 0x20, 0x30, 0xFF] {
             assert_eq!(parse(&[ty, 0, 0, 0, 0]), None, "type {ty:#x}");
         }
         assert_eq!(parse(&[0x02, 0x03, 0x01]), None);
@@ -258,11 +318,84 @@ mod tests {
         );
     }
 
+    fn text_msg(bytes: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x10];
+        v.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        v.extend_from_slice(bytes);
+        v
+    }
+
+    #[test]
+    fn text_messages() {
+        assert_eq!(
+            parse(&text_msg("ที่ hi".as_bytes())),
+            Some(ClientMsg::Text("ที่ hi".into()))
+        );
+        // ยาวพอดี 512 ได้, 513 ignore
+        let max = "a".repeat(TEXT_MAX_BYTES);
+        assert_eq!(
+            parse(&text_msg(max.as_bytes())),
+            Some(ClientMsg::Text(max.clone()))
+        );
+        assert_eq!(parse(&text_msg(&[b'a'; TEXT_MAX_BYTES + 1])), None);
+        // UTF-8 เสีย (ตัดกลาง "ท" = E0 B8 97)
+        assert_eq!(parse(&text_msg(&[0xE0, 0xB8])), None);
+        assert_eq!(parse(&text_msg(&[0xFF, b'a'])), None);
+        // ว่าง / len บอกยาวกว่าข้อมูลจริง / ไม่มี len
+        assert_eq!(parse(&text_msg(b"")), None);
+        assert_eq!(parse(&[0x10, 0x05, 0x00, b'a', b'b']), None);
+        assert_eq!(parse(&[0x10, 0x01]), None);
+        // ข้อมูลเกิน len → อ่านเท่าที่ len บอก (forward-compat)
+        assert_eq!(
+            parse(&[0x10, 0x01, 0x00, b'a', b'b']),
+            Some(ClientMsg::Text("a".into()))
+        );
+        // encode ไม่ตัดกลาง code point
+        let long = "ก".repeat(200); // 600 ไบต์
+        let enc = encode(&ClientMsg::Text(long));
+        let ClientMsg::Text(back) = parse(&enc).unwrap() else {
+            panic!()
+        };
+        assert_eq!(back.len(), 510);
+        assert!(back.chars().all(|c| c == 'ก'));
+    }
+
+    #[test]
+    fn key_messages() {
+        assert_eq!(
+            parse(&[0x11, keys::LEFT_ALT, 1]),
+            Some(ClientMsg::Key {
+                hid: keys::LEFT_ALT,
+                down: true
+            })
+        );
+        assert_eq!(
+            parse(&[0x11, keys::TAB, 0]),
+            Some(ClientMsg::Key {
+                hid: keys::TAB,
+                down: false
+            })
+        );
+        assert_eq!(parse(&[0x11, 0x00, 1]), None, "HID ไม่รู้จัก");
+        assert_eq!(parse(&[0x11, 0xFF, 1]), None);
+        assert_eq!(parse(&[0x11, keys::A]), None, "สั้นเกิน");
+        assert_eq!(
+            parse(&[0x12, 0xF1, keys::C]),
+            Some(ClientMsg::KeyTap {
+                mods: modbits::CTRL,
+                hid: keys::C
+            }),
+            "bit ที่ไม่รู้จักถูกตัด"
+        );
+        assert_eq!(parse(&[0x12, 0x01, 0x32]), None);
+        assert_eq!(parse(&[0x12, 0x01]), None);
+    }
+
     #[test]
     fn hello_contains_protocol_version() {
         let v: serde_json::Value = serde_json::from_str(&hello_json("PC")).unwrap();
         assert_eq!(v["type"], "hello");
-        assert_eq!(v["protocol"], 1);
+        assert_eq!(v["protocol"], 2);
         assert_eq!(v["pc_name"], "PC");
     }
 }

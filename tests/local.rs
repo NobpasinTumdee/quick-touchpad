@@ -24,6 +24,9 @@ impl InputBackend for Nop {
     fn button(&self, _: MouseButton, _: bool) {}
     fn click(&self, _: MouseButton) {}
     fn scroll(&self, _: i32, _: i32) {}
+    fn text(&self, _: &str) {}
+    fn key(&self, _: u8, _: bool) {}
+    fn key_tap(&self, _: u8, _: u8) {}
 }
 
 struct Fixture {

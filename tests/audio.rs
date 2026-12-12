@@ -62,6 +62,9 @@ impl InputBackend for Mock {
     fn button(&self, _: MouseButton, _: bool) {}
     fn click(&self, _: MouseButton) {}
     fn scroll(&self, _: i32, _: i32) {}
+    fn text(&self, _: &str) {}
+    fn key(&self, _: u8, _: bool) {}
+    fn key_tap(&self, _: u8, _: u8) {}
 }
 
 struct Srv {
@@ -210,11 +213,12 @@ async fn capture_runs_only_while_listening() {
     drop(a);
     tokio::time::sleep(GRACE * 2).await;
     assert!(srv.hub.is_capturing(), "ยังมีผู้ฟังอีกคน");
+    // จับเวลาก่อนปิด: ผู้ฟังออกจริง (เริ่มนับ grace) หลังจุดนี้เสมอ — ไม่ขึ้นกับว่าเทสต์ poll ช้าแค่ไหนตอนเครื่องโหลดหนัก
+    let left = Instant::now();
     b.close(None).await.unwrap();
     drop(b);
     // ผู้ฟังคนสุดท้ายออก → ยังทำงานในช่วง grace แล้วหยุด
     assert!(wait_until(|| srv.hub.listener_count() == 0, Duration::from_secs(2)).await);
-    let left = Instant::now();
     assert!(wait_until(|| !srv.hub.is_running(), Duration::from_secs(3)).await);
     assert!(
         left.elapsed() >= GRACE - Duration::from_millis(50),

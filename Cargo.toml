@@ -1,6 +1,6 @@
 [package]
 name = "quick-touchpad"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "ใช้มือถือเป็น touchpad ของ PC ผ่านหน้าเว็บ (ไม่ต้องลงแอป)"
 license = "MIT"

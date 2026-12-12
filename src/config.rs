@@ -8,7 +8,7 @@ pub const APP_NAME: &str = "Quick Touchpad";
 /// เวอร์ชันแอป (มาจาก Cargo.toml)
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// เวอร์ชันของ protocol (ส่งใน `hello` และ `/api/info`)
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// ไอคอนแอป 180×180 — ใช้ทั้งเป็น window icon ของ GUI และ apple-touch-icon ของหน้าเว็บ
 pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
@@ -73,6 +73,16 @@ pub const MAX_DEVICES: usize = 32;
 // ---------- Input ----------
 /// ค่าสูงสุด (สัมบูรณ์) ของ dx/dy สำหรับการขยับเมาส์
 pub const MAX_MOVE_DELTA: i32 = 2000;
+
+// ---------- Keyboard / input worker ----------
+/// ความยาวสูงสุดของข้อความ `0x10` (ไบต์ UTF-8) — ยาวกว่านี้ client แบ่งส่งเอง
+pub const TEXT_MAX_BYTES: usize = 512;
+/// ส่งข้อความเป็นชุดละประมาณนี้ (UTF-16 code unit) ต่อการเรียก SendInput ครั้งหนึ่ง
+pub const TEXT_BATCH_UNITS: usize = 32;
+/// พักระหว่างชุด กันโปรแกรมที่รับ input ช้าทำตัวอักษรหล่น
+pub const TEXT_BATCH_PAUSE: Duration = Duration::from_millis(2);
+/// ความจุคิวของ input worker (คำสั่ง) — เต็มแล้ว connection ต้องรอ (backpressure)
+pub const INPUT_QUEUE_CAPACITY: usize = 64;
 /// ค่าสูงสุด (สัมบูรณ์) ของ dx/dy สำหรับ scroll (หน่วย wheel, 120 = 1 notch)
 pub const MAX_SCROLL_DELTA: i32 = 2000;
 

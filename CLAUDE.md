@@ -1,7 +1,7 @@
 # CLAUDE.md — Quick Touchpad (คู่มือนักพัฒนา / Claude Code session ถัดไป)
 
 ## จุดประสงค์
-โปรแกรม Windows (Rust, exe ไฟล์เดียว) ที่ทำให้มือถือเป็น touchpad ของ PC ผ่านหน้าเว็บ
+โปรแกรม Windows (Rust, exe ไฟล์เดียว) ที่ทำให้มือถือเป็น touchpad + คีย์บอร์ด (+ ลำโพงของเสียง PC) ผ่านหน้าเว็บ
 มือถือไม่ต้องลงแอป แค่อยู่ network เดียวกัน (LAN / Tailscale / ZeroTier / WireGuard)
 
 ลำดับความสำคัญเวลาตัดสินใจ: **เสถียร > เบา > ใช้ง่าย > พัฒนาต่อง่าย**
@@ -34,8 +34,9 @@ spec ไม่ครบ/ขัดกัน → เลือกทางที่
             │ version: watch (long-poll /local/state)       │
             │ devices_rev / shutdown / window_open: watch   │
             └───────────────────────────────────────────────┘
-   server/ws.rs ──► input::InputBackend (trait) ─┬─ windows.rs (SendInput)
-                                                 └─ log.rs (--dry-run / non-Windows)
+   server/ws.rs ──► input::worker::InputQueue (bounded, thread "qt-input" เดียว)
+                     └─► input::InputBackend (trait) ─┬─ windows.rs (SendInput)
+                                                      └─ log.rs (--dry-run / non-Windows)
    server/audio.rs ◄── audio::AudioHub (broadcast) ◄── audio::AudioSource (trait) ─┬─ wasapi_source.rs
                                                                                    └─ Unsupported (non-Windows)
    gui/ (โปรเซส --window) ──► gui::Controller (trait) ──► client.rs (ureq) ──► /local/*
@@ -55,6 +56,28 @@ WASAPI loopback (shared, polling 10 ms, mix format f32 หรือ autoconvert)
 - error → backoff 0.5 → 5 วินาที; panic → `catch_unwind` แล้วเริ่มใหม่แบบ backoff (supervisor ใน `audio/mod.rs`)
 - default device เปลี่ยน → `capture()` คืน `Ok` → เปิดใหม่ทันที (เช็กทุก 500 ms) → format ใหม่ถูกส่งถ้า rate เปลี่ยน
 
+### คีย์บอร์ด (v0.3)
+
+```
+มือถือ: <textarea> ซ่อน (พิมพ์สด) / textarea ที่มองเห็น (พิมพ์แล้วส่ง) + toolbar
+  web/kbd-core.js (pure, มีเทสต์ node):  LiveTyper (diff ก่อน/หลังทุก `input`, sentinel), splitUtf8,
+                                          charToHid (US + เกษมณี), keyNameToHid, encode 0x10/0x11/0x12
+  web/app.js `kbd`: DOM — focus/blur, visualViewport, sticky modifier, auto-repeat, โหมด
+        │ /ws  0x10 ข้อความ · 0x11 ปุ่มค้าง · 0x12 ปุ่ม+mods
+        ▼
+server/ws.rs ── HeldInputs (จำปุ่มเมาส์/คีย์ที่ค้าง → ReleaseAll ตอนปิด) ──► InputQueue ──► worker thread
+  input/plan.rs (pure): ข้อความ → ชุด KeyEvent (≤32 unit/ชุด, \n→Enter), key_tap → ลำดับ mods/ปุ่ม
+  input/windows.rs: KeyEvent → INPUT (KEYEVENTF_UNICODE / hid_to_vk + wScan + EXTENDEDKEY), พัก 2 ms ระหว่างชุด
+```
+- **โหมดพิมพ์สด:** ไม่พึ่ง `keydown` (มือถือส่ง `Unidentified`/229) — เทียบค่าในช่องก่อน/หลังทุก `input` เป็น code point
+  → Backspace × (ตัวที่หาย) + ข้อความส่วนที่เพิ่ม (รองรับ autocorrect / composition ที่แก้คำย้อนหลัง)
+  - ช่องมี sentinel (`KBD_CFG.SENTINEL`) เสมอ: Android ไม่ส่ง `input` เมื่อลบในช่องว่าง; sentinel ถูกลบ → ส่ง Backspace แล้วเติมกลับ
+  - ห้ามแก้ค่าในช่องระหว่าง composing; รีเซ็ตเฉพาะหลัง composition / Enter / ว่าง 3 s / ยาวเกิน 200 ตัว
+  - caret ล็อกไว้ท้ายสุด; Enter = `beforeinput` (`insertLineBreak`) → ส่งปุ่ม Enter + `preventDefault`
+- **Input worker:** ทุก input (เมาส์+คีย์บอร์ด ทุก connection) ผ่านคิวเดียว → ลำดับถูกเสมอ; คิวเต็ม → session `await` (backpressure);
+  `Move` ที่ต่อกันในคิวถูกรวม; backend panic → `catch_unwind` แล้วทำต่อ
+- เพิ่มปุ่มใหม่: `src/keys.rs::KEYS` + `hid_to_vk` (มีเทสต์ว่าครบ) + `web/kbd-core.js` + ตาราง HID ใน `docs/PROTOCOL.md`
+
 ### Local control API (`/local/*`, ดูรายละเอียดใน `docs/PROTOCOL.md`)
 - loopback เท่านั้น, มี `Origin` → 403, ไม่มี CORS, `X-QT-Secret` constant-time (ยกเว้น `/local/show`)
 - `/local/state?since=` long-poll ผ่าน `AppState::subscribe_version()` (สูงสุด 25 s)
@@ -72,6 +95,7 @@ WASAPI loopback (shared, polling 10 ms, mix format f32 หรือ autoconvert)
 | `store.rs` | `data.json`: atomic write, สำรองไฟล์เสีย, `migrate()` ตาม `schema_version` (v2: `settings`) |
 | `pairing.rs` | PIN (ครั้งเดียว/ล็อก), token, constant-time compare, ชื่ออุปกรณ์จาก UA |
 | `protocol.rs` | binary protocol (pure, มี unit test) |
+| `keys.rs` | รายการปุ่ม USB HID ที่รองรับ + bit ของ modifier (ไม่ผูก OS) |
 | `netinfo.rs` | รายการ IPv4 + เรียงลำดับ + ตัวกรอง IP ต้นทาง |
 | `elevation.rs` | ตรวจ Admin (`TokenElevation`), เปิดใหม่ด้วย `runas`, `--wait-pid` |
 | `winproc.rs` | spawn/kill โปรเซสหน้าต่าง + Job Object + นำหน้าต่างขึ้นหน้า |
@@ -84,11 +108,11 @@ WASAPI loopback (shared, polling 10 ms, mix format f32 หรือ autoconvert)
 | `server/ws.rs` | session เมาส์: auth, hello, idle timeout, dispatch, ปล่อยปุ่มเมื่อปิด, close 1001 ตอน shutdown |
 | `server/audio.rs` | session เสียง `/audio`: 4001/4003/1001, Lagged → ข้าม, send timeout |
 | `server/local.rs` | `/local/*` + guard (loopback/Origin/secret) |
-| `input/` | `InputBackend` trait + `WindowsBackend` + `LogBackend` |
+| `input/` | `InputBackend` trait + `WindowsBackend` + `LogBackend`, `plan.rs` (ข้อความ/ปุ่ม → KeyEvent, pure), `worker.rs` (คิว + thread เดียว) |
 | `gui/` | eframe App (โปรเซส `--window`), `controller.rs` (trait `Controller` + HTTP), `fonts.rs`, `qr.rs` |
-| `web/` | หน้าเว็บมือถือ (vanilla JS) — `app.js`, `audio.js` — ฝังเข้า exe ด้วย `include_str!` |
+| `web/` | หน้าเว็บมือถือ (vanilla JS) — `app.js`, `kbd-core.js`, `audio.js` — ฝังเข้า exe ด้วย `include_str!` |
 | `build.rs` | ฝัง `assets/icon.ico` เป็น resource ของ exe (สร้าง `.res` เอง ไม่ต้องใช้ rc/windres) |
-| `tests/` | `server.rs` (เมาส์), `local.rs` (local API), `audio.rs` (เสียง ด้วย sine source ปลอม) |
+| `tests/` | `server.rs` (เมาส์+คีย์บอร์ด, ลำดับ, latency), `local.rs` (local API), `audio.rs` (เสียง ด้วย sine source ปลอม), `js/` (node --test ของ `kbd-core.js`) |
 
 **ขอบเขต:** `gui` ห้าม import axum/tokio/`state` — คุยกับ Main ผ่าน `Controller` (HTTP) เท่านั้น;
 `server` ห้าม import egui; `tray`/`main` คุยกับ server ผ่าน `AppState`
@@ -101,6 +125,8 @@ cargo run -- --headless --dry-run   # server + audio อย่างเดีย
 cargo run                           # tray + หน้าต่าง (หน้าต่างเป็นโปรเซสลูก --window)
 cargo run -- --minimized            # tray อย่างเดียว
 cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
+node --test tests/js/                # เทสต์ของ web/kbd-core.js (Node 18+, ไม่ต้องใช้ npm)
+cargo test --release --test server mouse_latency -- --nocapture   # วัด latency ของเมาส์ผ่าน input worker
 cargo test -- --ignored sendinput   # เทสต์ SendInput จริง (ขยับ cursor จริง)
 cargo test -- --ignored wasapi      # เปิด WASAPI loopback ของอุปกรณ์จริง 1 วินาที
 powershell -File scripts/make-icon.ps1  # สร้าง assets/icon.ico ใหม่ (หลายขนาด) จาก assets/icon.png
@@ -126,6 +152,8 @@ toolchain MSVC ไม่ได้รับผลกระทบ
 - ทุกอย่างต้องมีขอบเขต: ขนาดข้อความ, จำนวน connection, ขนาด body, จำนวนอุปกรณ์ — ห้ามคิว/buffer โตไม่จำกัด
 - ห้าม log รัวๆ ใน hot path (move/scroll) — `LogBackend` รวม event แล้ว log วินาทีละครั้ง
 - ข้อความ UI ฝั่ง PC อยู่ใน `src/i18n.rs` เท่านั้น / ฝั่งเว็บอยู่ใน `STRINGS` ของ `web/app.js`
+- logic ฝั่งเว็บที่ไม่แตะ DOM ใส่ใน `web/kbd-core.js` (หรือไฟล์ pure แบบเดียวกัน) แล้วเขียนเทสต์ใน `tests/js/`
+- ห้าม log เนื้อหาที่ผู้ใช้พิมพ์ (อาจเป็นรหัสผ่าน) — log ได้แค่ความยาว
 - ค่าคงที่อยู่ใน `src/config.rs` และ `CFG` บนสุดของ `web/app.js`
 - แก้ protocol ต้องอัปเดต `docs/PROTOCOL.md` เสมอ
 - ปล่อยเวอร์ชัน: bump `version` ใน `Cargo.toml` + เขียน `CHANGELOG.md`
@@ -136,13 +164,14 @@ toolchain MSVC ไม่ได้รับผลกระทบ
 - ไม่ส่งข้อมูลเมื่อไม่มีผู้ฟัง / ไม่มีเสียง — CPU ตอน idle ต้องใกล้ 0
 
 ## ขั้นตอน: เพิ่มข้อความ protocol ใหม่
-1. เลือก type จากช่วงที่จองไว้ (`0x10–0x1F` คีย์บอร์ด, `0x20–0x2F` media/ระบบ, `0x30+` อื่นๆ)
+1. เลือก type จากช่วงที่จองไว้ (`0x13–0x1F` คีย์บอร์ด, `0x20–0x2F` media/ระบบ, `0x30+` อื่นๆ)
 2. `src/protocol.rs`: เพิ่มค่าใน `msg_type`, variant ใน `ClientMsg`, แขนงใน `parse()` และ `encode()` (clamp ค่าตัวเลข)
 3. เพิ่ม unit test: ข้อความปกติ, สั้นเกิน, clamp, roundtrip
-4. ถ้าต้องการความสามารถใหม่จาก OS: เพิ่ม method ใน `InputBackend` แล้ว implement ทุก backend (`windows.rs`, `log.rs`, mock ใน `tests/server.rs`)
-5. `src/server/ws.rs::dispatch` — ส่งต่อไป backend
+4. ถ้าต้องการความสามารถใหม่จาก OS: เพิ่ม method ใน `InputBackend` แล้ว implement ทุก backend
+   (`windows.rs`, `log.rs`, mock ใน `tests/*.rs` และ `input/worker.rs` tests)
+5. `src/input/worker.rs::InputCmd` + `exec()` และ `src/server/ws.rs::dispatch` — ส่งเข้าคิวของ worker (ห้ามเรียก backend ตรงจาก session)
 6. `docs/PROTOCOL.md` — ตาราง + คำอธิบาย
-7. `web/app.js` — เพิ่มใน `MSG` และ `send`
+7. `web/app.js` — เพิ่มใน `MSG` และ `send` (คีย์บอร์ด: `web/kbd-core.js` + เทสต์ใน `tests/js/`)
 8. ถ้าเปลี่ยนแบบไม่เข้ากันกับของเดิม: bump `PROTOCOL_VERSION` (`config.rs`) และ `CFG.PROTOCOL` (`app.js`)
    (เพิ่ม type ใหม่อย่างเดียวไม่ต้อง bump เพราะ server เก่า ignore type ที่ไม่รู้จัก)
 
@@ -171,6 +200,8 @@ toolchain MSVC ไม่ได้รับผลกระทบ
 - เสียง: PCM ไม่บีบอัด ~1.5 Mbps/เครื่อง, หน่วง 100–250 ms, ล็อกจอมือถือ = หยุด, iPhone เงียบตามสวิตช์ silent (iOS < 16.4),
   เนื้อหา DRM อาจเงียบ; เปิดหน้าเว็บบน PC เครื่องเดียวกันแล้วเปิดเสียง = เสียงวนกลับ
 - tray menu/ข้อความเป็นภาษาไทยตาม `i18n::TH` (ยังไม่มีตัวเลือกภาษา)
+- คีย์บอร์ด: Ctrl+Alt+Del ส่งไม่ได้ (SAS), เกมบางเกมไม่รับ `KEYEVENTF_UNICODE`, emoji แบบ ZWJ/สีผิว/ธง ลบไม่พอดีในโหมดพิมพ์สด
+  (นับเป็น code point แต่ PC ลบตาม grapheme/unit ต่างกันแต่ละโปรแกรม), พิมพ์ลงหน้าต่าง admin ต้องโหมด Admin
 - ไม่มี UI เปลี่ยนพอร์ต / allow_public_ips (แก้ใน `data.json` ตอนโปรแกรมปิด)
 
 ## Decisions
@@ -232,9 +263,36 @@ toolchain MSVC ไม่ได้รับผลกระทบ
   ถ้าระบบหยุด context เอง (iOS) → "แตะเพื่อเปิดเสียงต่อ"
 - **shutdown**: หยุด audio → 1001 ให้ทุก WS (รอ ≤ 800 ms) → kill หน้าต่าง → `NIM_DELETE` → `exit(0)`
 
+### v0.3 (คีย์บอร์ด)
+- **รายการ HID กลางอยู่ใน `src/keys.rs`** (ไม่ผูก OS) — protocol ตรวจด้วย `keys::is_supported`; ตารางแปลงเป็น VK อยู่ใน backend
+- **ไม่รองรับ `0x32` (Non-US #) และ numpad** — toolbar ไม่ใช้, เลี่ยงความกำกวมของ VK_OEM_5
+- **`0x10` ที่ว่าง (`len` = 0) ignore** เหมือนข้อความผิดรูปแบบ; ข้อมูลยาวกว่า `len` → อ่านตาม `len` (forward-compat)
+- **mods ใน `0x12` ตัด bit ที่ไม่รู้จักทิ้ง (ไม่ ignore ทั้งข้อความ)**; mod ที่เป็นปุ่มเดียวกับ hid ไม่กดซ้ำ
+- **surrogate pair อยู่ในชุดเดียวกันเสมอ** (ชุดอาจเกิน 32 unit ได้ 1) — แยกชุดกลางคู่ = ตัวอักษรเสียถ้าโปรแกรมอ่านช้า
+- **`\n`/`\t` แปลงที่ server** (ใน `plan::text_batches`) — client ส่งข้อความหลายบรรทัดเป็น `0x10` ตรงๆ ได้
+- **Input worker = `tokio::mpsc` bounded (64) + std thread ที่ `blocking_recv`** — ไม่ต้องมี runtime ใน worker; คิวเต็ม → `send().await`
+- **ปล่อยปุ่มตอนปิด connection ผ่านคิวเดียวกัน** (`ReleaseAll` ต่อท้าย) เพื่อไม่ให้ "ปล่อย" แซง "กด" ที่ยังค้างในคิว;
+  `Drop` ทำ `try_send` และถ้าคิวเต็มใช้ thread ชั่วคราว `blocking_send` (ห้ามหาย)
+- **รวม `Move` ที่ต่อกันในคิว** — หลังข้อความยาวเมาส์ไม่หน่วงสะสม (ลำดับเทียบกับคำสั่งอื่นยังเหมือนเดิม)
+- **ping ไม่เข้าคิว** — ตอบ pong ทันทีแม้คิวมีข้อความยาว (client จึงไม่คิดว่าหลุด)
+- **sentinel = 4 ช่องว่าง** (ไม่ใช่ zero-width space): พฤติกรรมของ Backspace บนช่องว่างธรรมดาคาดเดาได้ทุกคีย์บอร์ด;
+  4 ตัวเผื่อคีย์บอร์ดที่ลบหลายตัวในครั้งเดียว (ลบทั้งคำ)
+- **เปิด/ปิดคีย์บอร์ดทำใน `touchend`** (+ `preventDefault` ใน `touchstart`) — ยังนับเป็น user gesture ให้ `focus()` บน iOS
+  และการแตะ ⌨ ตอนเปิดอยู่ไม่ทำให้ช่องพิมพ์ blur ก่อน
+- **toolbar เลื่อนซ้ายขวาด้วย JS เอง** — `touchstart` ต้อง `preventDefault` (กัน blur) ซึ่งทำให้ native scroll ไม่ทำงาน
+- **ปุ่ม Backspace (⌫) อยู่ใน toolbar ด้วย** (spec พูดถึง auto-repeat ของ Backspace) — ใช้ได้ทั้งสองโหมด
+- **modifier ที่ "ล็อก" ไม่ถูกใส่ใน mods ของ `0x12`** (PC กดค้างอยู่แล้วผ่าน `0x11`) — ไม่งั้น `0x12` จะปล่อยมันกลางทาง
+- **modifier ครั้งเดียวใช้กับตัวอักษรแรกตัวเดียว** — ถ้าคีย์บอร์ดใส่หลายตัวพร้อมกัน ที่เหลือเป็นข้อความปกติ
+- **ไม่ใส่ Shift เองจากตัวพิมพ์ใหญ่/สัญลักษณ์** (`!` → ปุ่ม 1) — Shift มาจาก toolbar เท่านั้น (ตาม spec: Ctrl+C ต้องไม่เป็น Ctrl+Shift+C)
+- **ตัวอักษรในผังเกษมณีที่เป็น ASCII** (`/ - _ % + " , . ( ) ?`) ใช้ตำแหน่งแป้น US — ไม่งั้นตัวเดียวกันจะมี 2 ปุ่ม
+- **โหมดพิมพ์แล้วส่ง: Enter หลังส่งเป็น `0x12` แยก** และล้างช่องเมื่อ `sendRaw` สำเร็จทุกท่อนขณะเชื่อมต่ออยู่
+- **คีย์บอร์ด Bluetooth รับเฉพาะในโหมดพิมพ์สด** — ในโหมดพิมพ์แล้วส่ง ลูกศรควรเลื่อน cursor ในช่องของมือถือเอง
+- **หลุดการเชื่อมต่อ → modifier ที่ล็อกกลับเป็นปิด** (server ปล่อยให้เองแล้ว); หน้าไปเบื้องหลัง/ปิดคีย์บอร์ด → ส่งปล่อยก่อน
+
 ## Roadmap (ออกแบบไว้ไม่ปิดทาง)
-- พิมพ์คีย์บอร์ดจากมือถือ (protocol `0x10–0x1F`, เพิ่ม method ใน `InputBackend`)
-- ปุ่ม media/เสียง (`0x20–0x2F`)
+- โหมดเกม: ส่ง scan code (`KEYEVENTF_SCANCODE`) แทน Unicode สำหรับเกมที่ไม่รับ Unicode
+- ปรับแต่ง toolbar เอง (เลือก/เรียงปุ่ม, ปุ่มลัดของผู้ใช้)
+- ปุ่ม media/เสียง (`0x20–0x2F`: play/pause, next, volume)
 - เปิดพร้อม Windows ผ่าน Task Scheduler (รองรับโหมด Admin โดยไม่ถาม UAC ทุกครั้ง) + `--minimized`
 - ปิดเสียงลำโพง PC ระหว่างส่งไปมือถือ (mute endpoint ระหว่างมีผู้ฟัง แล้วคืนค่าเดิม)
 - codec บีบอัด (Opus) เพื่อลด bandwidth จาก ~1.5 Mbps — ต้องการ WebCodecs (secure context) หรือ decoder ใน JS/wasm

@@ -41,7 +41,11 @@ html, body {
 [hidden] { display: none !important; }
 
 .view {
-  height: 100dvh;
+  /* --app-h / --app-top มาจาก visualViewport (iOS: คีย์บอร์ดทับหน้า ไม่ resize) */
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  height: var(--app-h, 100dvh);
+  transform: translateY(var(--app-top, 0px));
   padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
   display: flex;
   flex-direction: column;
@@ -217,3 +221,142 @@ html, body {
 }
 .primary-btn { background: var(--accent); color: #fff; }
 .danger-btn { background: transparent; color: var(--err); border: 1px solid var(--err); }
+
+/* ---------- คีย์บอร์ด ---------- */
+.kbd-btn {
+  flex: none;
+  width: 64px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  display: grid; place-items: center;
+  touch-action: none;
+}
+.kbd-btn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+.kbd-open .pad { min-height: 90px; }
+.kbd-open .pad-hint { display: none; }
+.kbd-open .buttons { padding-top: 6px; padding-bottom: 6px; }
+.kbd-open .mouse-btn { height: 44px; }
+
+.kbd-panel {
+  flex: none;
+  padding: 0 0 max(4px, var(--safe-bottom));
+  background: var(--bg);
+  position: relative;
+}
+.kbd-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 10px 6px; }
+.kbd-preview {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  line-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: .9rem;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: clip;
+}
+.kbd-preview.warn { color: var(--warn); }
+.kbd-chip {
+  flex: none;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 15px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: .85rem;
+  touch-action: none;
+}
+.kbd-toolbar {
+  display: flex;
+  gap: 6px;
+  padding: 0 10px 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  touch-action: pan-x;
+  -webkit-overflow-scrolling: touch;
+}
+.kbd-toolbar::-webkit-scrollbar { display: none; }
+.kbd-key {
+  flex: none;
+  min-width: 44px;
+  height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: .9rem;
+  white-space: nowrap;
+  touch-action: pan-x;
+}
+.kbd-key.down { background: var(--surface-2); border-color: var(--accent); }
+.kbd-key.once { background: #1e3a6b; border-color: var(--accent); }
+.kbd-key.locked { background: var(--accent); border-color: var(--accent); color: #fff; }
+.kbd-sep { flex: none; width: 1px; margin: 6px 2px; background: var(--border); }
+
+/* ช่องรับตัวอักษรของโหมดพิมพ์สด: ต้องโฟกัสได้ (ไม่ใช่ display:none) แต่มองไม่เห็น
+   font-size ≥ 16px ไม่งั้น iOS ซูมหน้าเองตอนโฟกัส */
+.kbd-live {
+  position: absolute;
+  left: 0; bottom: 0;
+  width: 1px; height: 1px;
+  opacity: 0;
+  font-size: 16px;
+  border: 0; padding: 0;
+  resize: none;
+  overflow: hidden;
+  caret-color: transparent;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.kbd-compose-row { display: flex; flex-direction: column; gap: 6px; padding: 0 10px 6px; }
+.kbd-compose {
+  width: 100%;
+  max-height: 30vh;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.4;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  resize: none;
+  user-select: text;
+  -webkit-user-select: text;
+  touch-action: pan-y;
+}
+.kbd-compose:focus { outline: none; border-color: var(--accent); }
+.kbd-compose.warn { border-color: var(--warn); }
+.kbd-compose-actions { display: flex; align-items: center; gap: 10px; }
+.kbd-check { flex: 1; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: .9rem; }
+.kbd-check input { width: 20px; height: 20px; accent-color: var(--accent); }
+.kbd-send {
+  flex: none;
+  height: 38px;
+  padding: 0 22px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  touch-action: none;
+}
+
+/* แนวนอน: จอเตี้ย ลดขนาดให้ pad ยังเหลือที่ */
+@media (max-height: 500px) {
+  .kbd-open .topbar { min-height: 36px; padding-top: 2px; padding-bottom: 2px; }
+  .kbd-open .mouse-btn { height: 36px; }
+  .kbd-open .pad { min-height: 60px; }
+  .kbd-key { height: 34px; }
+}

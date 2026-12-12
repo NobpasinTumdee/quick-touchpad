@@ -1,7 +1,8 @@
 //! Integration test: เปิด server จริงบน port ว่าง + mock backend ที่บันทึก event
 //!
 //! ครอบคลุม: จับคู่ผ่าน HTTP → WS → move/click/scroll/button/ping,
-//! token ผิด → 4001, ลบอุปกรณ์ระหว่างเชื่อมต่อ → 4001, หลุดขณะกดปุ่มค้าง → ปล่อยปุ่ม
+//! token ผิด → 4001, ลบอุปกรณ์ระหว่างเชื่อมต่อ → 4001, หลุดขณะกดปุ่มค้าง → ปล่อยปุ่ม,
+//! คีย์บอร์ด (ลำดับเมาส์/ข้อความ, ปล่อยปุ่มคีย์บอร์ดที่ค้าง, เมาส์ยังใช้ได้ตอนคิวมีข้อความยาว)
 
 use futures_util::{SinkExt, StreamExt};
 use quick_touchpad::input::{InputBackend, MouseButton};
@@ -22,6 +23,9 @@ enum Ev {
     Button(MouseButton, bool),
     Click(MouseButton),
     Scroll(i32, i32),
+    Text(String),
+    Key(u8, bool),
+    KeyTap(u8, u8),
 }
 
 #[derive(Default)]
@@ -61,6 +65,17 @@ impl InputBackend for Mock {
     }
     fn scroll(&self, dx: i32, dy: i32) {
         self.push(Ev::Scroll(dx, dy));
+    }
+    fn text(&self, text: &str) {
+        // จำลองการพิมพ์ที่ใช้เวลา (ชุดละ 32 ตัว + พัก) — ข้อความ 512 ไบต์ ≈ 30 ms
+        std::thread::sleep(Duration::from_micros(60) * text.len() as u32);
+        self.push(Ev::Text(text.to_string()));
+    }
+    fn key(&self, hid: u8, down: bool) {
+        self.push(Ev::Key(hid, down));
+    }
+    fn key_tap(&self, mods: u8, hid: u8) {
+        self.push(Ev::KeyTap(mods, hid));
     }
 }
 
@@ -148,7 +163,7 @@ async fn expect_hello(ws: &mut Ws) {
     };
     let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
     assert_eq!(v["type"], "hello");
-    assert_eq!(v["protocol"], 1);
+    assert_eq!(v["protocol"], 2);
     assert_eq!(v["pc_name"], "TEST-PC");
 }
 
@@ -179,7 +194,7 @@ async fn info_endpoint() {
     assert_eq!(status, 200);
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["name"], "TEST-PC");
-    assert_eq!(v["protocol"], 1);
+    assert_eq!(v["protocol"], 2);
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     let (status, _) = http(srv.addr, "GET", "/", "").await;
     assert_eq!(status, 200);
@@ -408,4 +423,200 @@ async fn connection_limit() {
     let res = tokio_tungstenite::connect_async(format!("ws://{}/ws?t={token}", srv.addr)).await;
     assert!(res.is_err(), "connection ที่ 9 ต้องถูกปฏิเสธ");
     drop(conns);
+}
+
+async fn ping_pong(ws: &mut Ws) -> Duration {
+    let t = std::time::Instant::now();
+    send(ws, ClientMsg::Ping).await;
+    loop {
+        if next(ws).await == Some(Message::Binary(vec![0x0A].into())) {
+            return t.elapsed();
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyboard_and_mouse_keep_order() {
+    let srv = start().await;
+    let (token, _) = pair(&srv).await;
+    let mut ws = connect(srv.addr, &token).await;
+    expect_hello(&mut ws).await;
+    let click = ClientMsg::Click {
+        button: MouseButton::Left,
+    };
+    send(&mut ws, click.clone()).await;
+    send(&mut ws, ClientMsg::Text("สวัสดี ".into())).await;
+    send(&mut ws, click.clone()).await;
+    send(&mut ws, ClientMsg::Text("😀 hi".into())).await;
+    send(&mut ws, ClientMsg::KeyTap { mods: 1, hid: 0x06 }).await;
+    send(&mut ws, click).await;
+    // UTF-8 เสีย / HID ไม่รู้จัก → ignore ไม่ตัดการเชื่อมต่อ
+    ws.send(Message::Binary(vec![0x10, 0x02, 0x00, 0xE0, 0xB8].into()))
+        .await
+        .unwrap();
+    ws.send(Message::Binary(vec![0x11, 0x00, 0x01].into()))
+        .await
+        .unwrap();
+    ping_pong(&mut ws).await;
+    let l = Ev::Click(MouseButton::Left);
+    assert_eq!(
+        srv.mock.wait_for(6).await,
+        [
+            l.clone(),
+            Ev::Text("สวัสดี ".into()),
+            l.clone(),
+            Ev::Text("😀 hi".into()),
+            Ev::KeyTap(1, 0x06),
+            l,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn disconnect_releases_held_keys() {
+    let srv = start().await;
+    let (token, _) = pair(&srv).await;
+    let mut ws = connect(srv.addr, &token).await;
+    expect_hello(&mut ws).await;
+    send(
+        &mut ws,
+        ClientMsg::Key {
+            hid: 0xE2,
+            down: true,
+        },
+    )
+    .await; // Alt ค้าง
+    send(&mut ws, ClientMsg::KeyTap { mods: 0, hid: 0x2B }).await; // Tab
+    send(
+        &mut ws,
+        ClientMsg::Key {
+            hid: 0xE0,
+            down: true,
+        },
+    )
+    .await; // Ctrl ค้าง
+    send(
+        &mut ws,
+        ClientMsg::Key {
+            hid: 0xE0,
+            down: false,
+        },
+    )
+    .await; // ปล่อย Ctrl เอง
+    ping_pong(&mut ws).await;
+    drop(ws); // หลุดขณะ Alt ค้าง
+    let ev = srv.mock.wait_for(5).await;
+    assert_eq!(
+        ev,
+        [
+            Ev::Key(0xE2, true),
+            Ev::KeyTap(0, 0x2B),
+            Ev::Key(0xE0, true),
+            Ev::Key(0xE0, false),
+            Ev::Key(0xE2, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mouse_still_works_with_long_text_queued() {
+    let srv = start().await;
+    let (token, _) = pair(&srv).await;
+    let mut ws = connect(srv.addr, &token).await;
+    expect_hello(&mut ws).await;
+    // ~20 × 30 ms = 600 ms ของข้อความในคิว
+    let long = "ก".repeat(170); // 510 ไบต์
+    for _ in 0..20 {
+        send(&mut ws, ClientMsg::Text(long.clone())).await;
+    }
+    // ระหว่างนั้น ping ยังตอบทันที (session ไม่ถูกบล็อก) และเมาส์เข้าคิวต่อท้าย
+    let worst = ping_pong(&mut ws).await;
+    for _ in 0..50 {
+        send(&mut ws, ClientMsg::Move { dx: 2, dy: 1 }).await;
+    }
+    assert!(worst < Duration::from_millis(100), "ping ช้า: {worst:?}");
+    let started = std::time::Instant::now();
+    loop {
+        let ev = srv.mock.events();
+        let moved: i32 = ev
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Move(dx, _) => Some(*dx),
+                _ => None,
+            })
+            .sum();
+        if moved == 100 {
+            let texts = ev.iter().filter(|e| matches!(e, Ev::Text(_))).count();
+            assert_eq!(texts, 20, "เมาส์ต้องตามหลังข้อความ (ลำดับเดิม)");
+            let moves = ev.iter().filter(|e| matches!(e, Ev::Move(..))).count();
+            assert!(moves < 50, "move ที่ค้างในคิวต้องถูกรวม ({moves})");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "เมาส์ค้าง");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// เวลาจากส่ง move ทาง WebSocket จนถึง backend (ผ่าน input worker) — `--nocapture` เพื่อดูตัวเลข
+#[tokio::test(flavor = "multi_thread")]
+async fn mouse_latency_through_worker() {
+    #[derive(Default)]
+    struct Stamp(Mutex<Vec<(i32, std::time::Instant)>>);
+    impl InputBackend for Stamp {
+        fn move_rel(&self, dx: i32, _: i32) {
+            self.0.lock().unwrap().push((dx, std::time::Instant::now()));
+        }
+        fn button(&self, _: MouseButton, _: bool) {}
+        fn click(&self, _: MouseButton) {}
+        fn scroll(&self, _: i32, _: i32) {}
+        fn text(&self, _: &str) {}
+        fn key(&self, _: u8, _: bool) {}
+        fn key_tap(&self, _: u8, _: u8) {}
+    }
+    let state = AppState::new(
+        Loaded {
+            data: Data::default(),
+            backup: None,
+        },
+        None,
+        "TEST-PC".into(),
+    );
+    let pin = state.snapshot().pin;
+    let quick_touchpad::state::PairOutcome::Paired { token, .. } = state.try_pair(&pin, "Android")
+    else {
+        panic!("pair")
+    };
+    let stamp = Arc::new(Stamp::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(
+        listener,
+        ServerCtx::new(Arc::clone(&state), stamp.clone()),
+    ));
+    let mut ws = connect(addr, &token).await;
+    expect_hello(&mut ws).await;
+    // 300 move ห่างกัน 8 ms (~120 Hz) — dx ไม่ซ้ำกันเพื่อจับคู่เวลา
+    let mut sent = Vec::new();
+    for i in 1..=300 {
+        sent.push(std::time::Instant::now());
+        send(&mut ws, ClientMsg::Move { dx: i, dy: 0 }).await;
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let got = stamp.0.lock().unwrap().clone();
+    let mut lat: Vec<Duration> = got
+        .iter()
+        .filter_map(|&(dx, at)| sent.get(dx as usize - 1).map(|s| at - *s))
+        .collect();
+    lat.sort();
+    let p = |q: f64| lat[((lat.len() - 1) as f64 * q) as usize];
+    eprintln!(
+        "mouse latency ws→backend: n={} p50={:?} p99={:?} max={:?}",
+        lat.len(),
+        p(0.5),
+        p(0.99),
+        lat[lat.len() - 1]
+    );
+    assert_eq!(lat.len(), 300, "ไม่ควรรวม move ที่มาห่างกัน 8 ms");
+    assert!(p(0.99) < Duration::from_millis(20));
 }

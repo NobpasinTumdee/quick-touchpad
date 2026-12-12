@@ -4,25 +4,25 @@
 //! 1. จองช่อง connection (เต็ม → 503 ก่อน upgrade)
 //! 2. upgrade → ตรวจ token ไม่ผ่าน → Close 4001 "unpaired"
 //! 3. ส่ง `hello` (text JSON), อัปเดต last_seen, ทำเครื่องหมายออนไลน์
-//! 4. วนรับข้อความ: binary → protocol → InputBackend, ping → pong
+//! 4. วนรับข้อความ: binary → protocol → คิวของ input worker (รอถ้าคิวเต็ม), ping → pong
 //!    - ไม่มีข้อความเลย `WS_IDLE_TIMEOUT` → ปิด
 //!    - อุปกรณ์ถูกลบ → Close 4001 ทันที
 //!    - ออกจากโปรแกรม → Close 1001
-//! 5. ปิดด้วยเหตุผลใดก็ตาม → ปล่อยปุ่มที่ connection นี้กดค้างไว้ทั้งหมด ([`HeldButtons`] Drop)
+//! 5. ปิดด้วยเหตุผลใดก็ตาม → ปล่อยปุ่มเมาส์/คีย์บอร์ดที่ connection นี้กดค้างไว้ทั้งหมด ([`HeldInputs`] Drop)
 
 use super::ServerCtx;
 use crate::config::{
     WS_CLOSE_GOING_AWAY, WS_CLOSE_GOING_AWAY_REASON, WS_CLOSE_SEND_TIMEOUT, WS_CLOSE_UNPAIRED,
     WS_CLOSE_UNPAIRED_REASON, WS_IDLE_TIMEOUT, WS_MAX_MESSAGE_BYTES,
 };
-use crate::input::{InputBackend, MouseButton};
+use crate::input::MouseButton;
+use crate::input::worker::{InputCmd, InputQueue, KeySet};
 use crate::protocol::{self, ClientMsg};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use std::sync::Arc;
 
 #[derive(Deserialize)]
 pub struct WsQuery {
@@ -47,32 +47,42 @@ pub async fn handler(
         })
 }
 
-/// ปุ่มที่ connection นี้กดค้างไว้ — ปล่อยทั้งหมดเมื่อ drop (รวมถึงกรณี panic / task ถูกยกเลิก)
-pub struct HeldButtons {
-    input: Arc<dyn InputBackend>,
-    held: [bool; 3],
+/// ปุ่มเมาส์/คีย์บอร์ดที่ connection นี้กดค้างไว้ — ปล่อยทั้งหมดเมื่อ drop (รวมถึงกรณี panic / task ถูกยกเลิก)
+///
+/// คำสั่งปล่อยต่อท้ายคิวของ worker จึงทำหลังคำสั่งเดิมของ connection นี้เสมอ
+pub struct HeldInputs {
+    queue: InputQueue,
+    buttons: [bool; 3],
+    keys: KeySet,
 }
 
-impl HeldButtons {
-    pub fn new(input: Arc<dyn InputBackend>) -> Self {
+impl HeldInputs {
+    pub fn new(queue: InputQueue) -> Self {
         Self {
-            input,
-            held: [false; 3],
+            queue,
+            buttons: [false; 3],
+            keys: KeySet::default(),
         }
     }
 
-    pub fn button(&mut self, b: MouseButton, down: bool) {
-        self.input.button(b, down);
-        self.held[b.index()] = down;
+    pub async fn button(&mut self, b: MouseButton, down: bool) {
+        self.buttons[b.index()] = down;
+        self.queue.send(InputCmd::Button(b, down)).await;
+    }
+
+    pub async fn key(&mut self, hid: u8, down: bool) {
+        self.keys.set(hid, down);
+        self.queue.send(InputCmd::Key(hid, down)).await;
     }
 }
 
-impl Drop for HeldButtons {
+impl Drop for HeldInputs {
     fn drop(&mut self) {
-        for b in MouseButton::ALL {
-            if self.held[b.index()] {
-                self.input.button(b, false);
-            }
+        if self.buttons.iter().any(|b| *b) || !self.keys.is_empty() {
+            self.queue.send_from_sync(InputCmd::ReleaseAll {
+                buttons: self.buttons,
+                keys: self.keys,
+            });
         }
     }
 }
@@ -116,7 +126,7 @@ async fn session(mut socket: WebSocket, ctx: ServerCtx, token: String) {
     }
     ctx.state.touch_last_seen(&device_id);
     let _online = ctx.state.go_online(&device_id);
-    let mut held = HeldButtons::new(Arc::clone(&ctx.input));
+    let mut held = HeldInputs::new(ctx.input.clone());
 
     loop {
         tokio::select! {
@@ -129,7 +139,7 @@ async fn session(mut socket: WebSocket, ctx: ServerCtx, token: String) {
                 match msg {
                     Message::Binary(bytes) => {
                         let Some(cmd) = protocol::parse(&bytes) else { continue };
-                        if dispatch(cmd, &ctx.input, &mut held)
+                        if dispatch(cmd, &ctx.input, &mut held).await
                             && socket.send(Message::Binary(protocol::PONG.to_vec().into())).await.is_err()
                         {
                             break;
@@ -156,14 +166,24 @@ async fn session(mut socket: WebSocket, ctx: ServerCtx, token: String) {
     // `held` drop → ปล่อยปุ่มที่ค้าง, `_online` drop → ออฟไลน์
 }
 
-/// ส่งคำสั่งไป backend — คืน `true` ถ้าต้องตอบ pong
-fn dispatch(cmd: ClientMsg, input: &Arc<dyn InputBackend>, held: &mut HeldButtons) -> bool {
-    match cmd {
-        ClientMsg::Move { dx, dy } => input.move_rel(dx, dy),
-        ClientMsg::Button { button, down } => held.button(button, down),
-        ClientMsg::Click { button } => input.click(button),
-        ClientMsg::Scroll { dx, dy } => input.scroll(dx, dy),
+/// ส่งคำสั่งเข้าคิวของ input worker (รอถ้าคิวเต็ม) — คืน `true` ถ้าต้องตอบ pong
+async fn dispatch(cmd: ClientMsg, queue: &InputQueue, held: &mut HeldInputs) -> bool {
+    let cmd = match cmd {
         ClientMsg::Ping => return true,
-    }
+        ClientMsg::Button { button, down } => {
+            held.button(button, down).await;
+            return false;
+        }
+        ClientMsg::Key { hid, down } => {
+            held.key(hid, down).await;
+            return false;
+        }
+        ClientMsg::Move { dx, dy } => InputCmd::Move(dx, dy),
+        ClientMsg::Click { button } => InputCmd::Click(button),
+        ClientMsg::Scroll { dx, dy } => InputCmd::Scroll(dx, dy),
+        ClientMsg::Text(text) => InputCmd::Text(text),
+        ClientMsg::KeyTap { mods, hid } => InputCmd::KeyTap(mods, hid),
+    };
+    queue.send(cmd).await;
     false
 }

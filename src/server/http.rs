@@ -14,6 +14,7 @@ use serde_json::json;
 const INDEX_HTML: &str = include_str!("../../web/index.html");
 const APP_JS: &str = include_str!("../../web/app.js");
 const AUDIO_JS: &str = include_str!("../../web/audio.js");
+const KBD_CORE_JS: &str = include_str!("../../web/kbd-core.js");
 const STYLE_CSS: &str = include_str!("../../web/style.css");
 const MANIFEST: &str = include_str!("../../web/manifest.webmanifest");
 
@@ -38,6 +39,10 @@ pub async fn app_js() -> Response {
 
 pub async fn audio_js() -> Response {
     asset(AUDIO_JS, "text/javascript; charset=utf-8", "no-cache")
+}
+
+pub async fn kbd_core_js() -> Response {
+    asset(KBD_CORE_JS, "text/javascript; charset=utf-8", "no-cache")
 }
 
 pub async fn style_css() -> Response {

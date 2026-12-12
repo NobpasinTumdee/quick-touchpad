@@ -1,8 +1,10 @@
 //! backend ที่แค่ log — ใช้บน non-Windows, `--dry-run` และตอน debug
 //!
 //! การขยับเมาส์และ scroll ถูกรวมแล้ว log สรุปไม่เกินวินาทีละครั้ง (ห้าม log รัวๆ ใน hot path)
+//! ข้อความที่พิมพ์ log แค่ความยาว (อาจเป็นรหัสผ่าน — ห้าม log เนื้อหา)
 
 use super::{InputBackend, MouseButton};
+use crate::keys;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -87,5 +89,24 @@ impl InputBackend for LogBackend {
             p.sx = p.sx.saturating_add(i64::from(dx));
             p.sy = p.sy.saturating_add(i64::from(dy));
         });
+    }
+
+    fn text(&self, text: &str) {
+        self.event(format_args!("text ({} chars)", text.chars().count()));
+    }
+
+    fn key(&self, hid: u8, down: bool) {
+        self.event(format_args!(
+            "key {} {}",
+            keys::name(hid).unwrap_or("?"),
+            if down { "down" } else { "up" }
+        ));
+    }
+
+    fn key_tap(&self, mods: u8, hid: u8) {
+        self.event(format_args!(
+            "key tap mods={mods:#06b} {}",
+            keys::name(hid).unwrap_or("?")
+        ));
     }
 }

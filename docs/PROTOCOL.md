@@ -1,9 +1,10 @@
-# Quick Touchpad — Protocol (version 1)
+# Quick Touchpad — Protocol (version 2)
 
 เอกสารนี้คือสัญญาระหว่าง server (`src/server/`, `src/protocol.rs`) กับหน้าเว็บ (`web/app.js`)
-**แก้ protocol ต้องแก้ครบชุด:** `protocol.rs` + unit test + เอกสารนี้ + `app.js` (เสียง: `server/audio.rs` + `web/audio.js`)
+**แก้ protocol ต้องแก้ครบชุด:** `protocol.rs` + unit test + เอกสารนี้ + `app.js` / `kbd-core.js` (เสียง: `server/audio.rs` + `web/audio.js`)
 
-- protocol version ปัจจุบัน: **1** (ส่งใน `GET /api/info` และข้อความ `hello`)
+- protocol version ปัจจุบัน: **2** (ส่งใน `GET /api/info` และข้อความ `hello`)
+  - v2 (0.3.0): เพิ่มคีย์บอร์ด `0x10–0x12` — server v1 ignore type ที่ไม่รู้จัก จึงไม่พัง แต่พิมพ์ไม่ได้
 - ทุก endpoint ยอมรับเฉพาะ IP ต้นทางที่เป็น loopback / private / CGNAT-VPN / link-local
   (`127/8`, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`) — อื่นๆ ได้ `403`
   เว้นแต่ตั้ง `allow_public_ips: true` ใน `data.json`
@@ -13,9 +14,9 @@
 | Method | Path | ผลลัพธ์ |
 |---|---|---|
 | GET | `/` (`/index.html`) | หน้าเว็บ (`Cache-Control: no-cache`) |
-| GET | `/app.js`, `/audio.js`, `/style.css`, `/manifest.webmanifest` | static (`no-cache`) |
+| GET | `/app.js`, `/kbd-core.js`, `/audio.js`, `/style.css`, `/manifest.webmanifest` | static (`no-cache`) |
 | GET | `/icon.png` | ไอคอน 180×180 (`max-age=86400`) |
-| GET | `/api/info` | `{ "name": "<COMPUTERNAME>", "version": "0.2.0", "protocol": 1 }` |
+| GET | `/api/info` | `{ "name": "<COMPUTERNAME>", "version": "0.3.0", "protocol": 2 }` |
 | POST | `/api/pair` | จับคู่ด้วย PIN (ดูด้านล่าง) |
 | GET | `/ws?t=<token>` | WebSocket (เมาส์) |
 | GET | `/audio?t=<token>` | WebSocket (เสียงจาก PC) — ดู "Audio WebSocket" |
@@ -42,7 +43,7 @@ Request body (JSON, สูงสุด 1 KB): `{ "pin": "1234" }`
 - ขนาดข้อความ/frame สูงสุด 1 KB, เปิดพร้อมกันได้สูงสุด 8 connection (เกิน → HTTP 503 ก่อน upgrade)
 - หลัง upgrade server ตรวจ token:
   - ไม่ถูกต้อง → Close **4001** `"unpaired"`
-  - ถูกต้อง → ส่ง text JSON `{"type":"hello","protocol":1,"pc_name":"..."}`
+  - ถูกต้อง → ส่ง text JSON `{"type":"hello","protocol":2,"pc_name":"..."}`
     (client ถือว่า "เชื่อมต่อแล้ว" เมื่อได้ hello)
 
 ### Binary messages (little-endian)
@@ -57,17 +58,59 @@ Request body (JSON, สูงสุด 1 KB): `{ "pin": "1234" }`
 | `0x04` | C→S | `dx:i16, dy:i16` | scroll หน่วย wheel (120 = 1 notch, ไม่ต้องลงตัว 120) — clamp ±2000 |
 | `0x09` | C→S | – | ping |
 | `0x0A` | S→C | – | pong |
+| `0x10` | C→S | `len:u16, utf8[len]` | พิมพ์ข้อความ Unicode — `len` 1–512 ไบต์ (ยาวกว่านี้ client แบ่งส่งโดยไม่ตัดกลาง code point); LF = Enter, TAB = Tab, CR ข้าม |
+| `0x11` | C→S | `hid:u8, down:u8` | กด (`down≠0`) / ปล่อยปุ่มค้าง เช่นล็อก Alt แล้วกด Tab หลายครั้ง |
+| `0x12` | C→S | `mods:u8, hid:u8` | กดปุ่มหนึ่งครั้งพร้อม modifier แบบ atomic — bit0=Ctrl bit1=Shift bit2=Alt bit3=Win (bit อื่นถูกตัด) |
 
 ทิศของ scroll ตรงกับ Windows: `dy > 0` = หมุนล้อขึ้น (ดูเนื้อหาด้านบน), `dx > 0` = เลื่อนไปทางขวา
 (การกลับทิศ "เลื่อนแบบธรรมชาติ" ทำที่ client)
 
-**ช่วงที่จองไว้ (ห้ามใช้ตอนนี้):** `0x10–0x1F` คีย์บอร์ด, `0x20–0x2F` media/ระบบ, `0x30+` สำรอง
+**ช่วงที่จองไว้ (ห้ามใช้ตอนนี้):** `0x13–0x1F` คีย์บอร์ด, `0x20–0x2F` media/ระบบ, `0x30+` สำรอง
+
+### คีย์บอร์ด
+
+- ปุ่มใช้รหัส **USB HID Usage ID** (Keyboard page `0x07`) — ไม่ผูกกับ OS; backend แต่ละ OS แปลงเอง
+  (Windows: `src/input/windows.rs::hid_to_vk`, รายการกลาง: `src/keys.rs::KEYS`, ฝั่งเว็บ: `web/kbd-core.js`)
+- `0x10` ส่งเป็น Unicode ทีละ UTF-16 code unit (`KEYEVENTF_UNICODE`) → ตัวอักษรบน PC ตรงกับมือถือ
+  **ไม่ว่า PC ตั้งภาษาอะไรไว้**; server พิมพ์เป็นชุดละ ~32 code unit พัก 2 ms ระหว่างชุด
+- `0x12`: กด mods (Ctrl → Shift → Alt → Win) → กด/ปล่อยปุ่ม → ปล่อย mods ย้อนลำดับ ใน `SendInput` ครั้งเดียว (ไม่มี modifier ค้าง)
+- UTF-8 เสีย / ยาวเกิน 512 / `len` = 0 / `len` ยาวกว่าข้อมูล / HID ไม่รู้จัก → **ignore** (ไม่ตัดการเชื่อมต่อ)
+- connection ปิด → server ปล่อยทุกปุ่มที่ connection นั้นกดค้างด้วย `0x11` (เหมือนปุ่มเมาส์)
+- ลำดับ: input ทั้งเมาส์และคีย์บอร์ดของทุก connection ผ่าน worker thread เดียว (คิวมีขอบเขต) → ทำตามลำดับที่ส่งมาเสมอ
+
+ตาราง HID ที่รองรับ (ค่าอื่น ignore):
+
+| HID | ปุ่ม | HID | ปุ่ม |
+|---|---|---|---|
+| `0x04`–`0x1D` | A–Z | `0x3A`–`0x45` | F1–F12 |
+| `0x1E`–`0x26` | 1–9 | `0x46` | PrintScreen |
+| `0x27` | 0 | `0x47` | ScrollLock |
+| `0x28` | Enter | `0x48` | Pause |
+| `0x29` | Escape | `0x49` | Insert |
+| `0x2A` | Backspace | `0x4A` | Home |
+| `0x2B` | Tab | `0x4B` | PageUp |
+| `0x2C` | Space | `0x4C` | Delete |
+| `0x2D` | `-` `_` | `0x4D` | End |
+| `0x2E` | `=` `+` | `0x4E` | PageDown |
+| `0x2F` | `[` `{` | `0x4F` | ArrowRight |
+| `0x30` | `]` `}` | `0x50` | ArrowLeft |
+| `0x31` | `\` `\|` | `0x51` | ArrowDown |
+| `0x33` | `;` `:` | `0x52` | ArrowUp |
+| `0x34` | `'` `"` | `0x65` | ContextMenu (Menu) |
+| `0x35` | `` ` `` `~` | `0xE0` / `0xE4` | Ctrl ซ้าย / ขวา |
+| `0x36` | `,` `<` | `0xE1` / `0xE5` | Shift ซ้าย / ขวา |
+| `0x37` | `.` `>` | `0xE2` / `0xE6` | Alt ซ้าย / ขวา (AltGr) |
+| `0x38` | `/` `?` | `0xE3` / `0xE7` | Win ซ้าย / ขวา |
+| `0x39` | CapsLock | | |
+
+(`0x32` Non-US `#` และปุ่ม numpad ยังไม่รองรับ) ปุ่มที่ Windows ต้องตั้ง `KEYEVENTF_EXTENDEDKEY`:
+ลูกศร, Home/End, PageUp/PageDown, Insert/Delete, Ctrl/Alt ขวา, Win, Menu, PrintScreen
 
 ### กติกา forward-compat (server)
 
 - type ที่ไม่รู้จัก → ignore (ไม่ตัดการเชื่อมต่อ)
 - payload สั้นกว่าที่กำหนด / btn ไม่รู้จัก → ignore
-- payload ยาวกว่าที่กำหนด → อ่านเฉพาะส่วนที่รู้จัก (เวอร์ชันหน้าต่อท้าย field ได้)
+- payload ยาวกว่าที่กำหนด → อ่านเฉพาะส่วนที่รู้จัก (เวอร์ชันหน้าต่อท้าย field ได้) — `0x10` อ่านตาม `len`
 - text message จาก client → ignore (แต่นับเป็น activity)
 
 ### Close codes
