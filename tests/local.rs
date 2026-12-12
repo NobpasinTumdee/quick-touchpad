@@ -35,6 +35,25 @@ struct Fixture {
     commands: Arc<Mutex<Vec<AppCommand>>>,
 }
 
+/// จับคู่ 1 เครื่องผ่าน AppState (ขั้นตอนเดียวกับมือถือ)
+fn pair_device(state: &AppState) {
+    use quick_touchpad::crypto::{self, KeyPair};
+    use quick_touchpad::pairing::PairMode;
+    use quick_touchpad::state::{PairFinishOutcome, PairStartOutcome};
+    state.set_window_open(true);
+    let kp = KeyPair::random().unwrap();
+    let PairStartOutcome::Started(st) = state.pair_start(&kp.public) else {
+        panic!("start")
+    };
+    let t = crypto::transcript(&kp.public, &st.spk, &st.sn);
+    let pin = state.snapshot().pin;
+    let proof = crypto::proof_client(pin.as_bytes(), &t);
+    assert!(matches!(
+        state.pair_finish(&st.pair_id, PairMode::Pin, &proof, "Android"),
+        PairFinishOutcome::Paired { .. }
+    ));
+}
+
 fn fixture() -> Fixture {
     let state = AppState::new(
         Loaded {
@@ -79,7 +98,11 @@ impl<'a> Req<'a> {
 }
 
 async fn call(app: &axum::Router, r: Req<'_>) -> (StatusCode, axum::http::HeaderMap, String) {
-    let mut b = Request::builder().method(r.method).uri(r.path);
+    // router ที่ไม่ผ่าน serve() มีพอร์ต 0 → Host ต้องเป็น :0
+    let mut b = Request::builder()
+        .method(r.method)
+        .uri(r.path)
+        .header("Host", "127.0.0.1:0");
     if let Some(s) = r.secret {
         b = b.header("X-QT-Secret", s);
     }
@@ -198,8 +221,7 @@ async fn actions_change_state_and_send_commands() {
     assert_eq!(call(&f.app, r).await.0, StatusCode::BAD_REQUEST);
 
     // จับคู่ 1 เครื่องแล้วลบผ่าน API
-    let pin = f.state.snapshot().pin;
-    f.state.try_pair(&pin, "Android");
+    pair_device(&f.state);
     let id = f.state.snapshot().devices[0].id.clone();
     let body = format!(r#"{{"id":"{id}"}}"#);
     let mut r = Req::new("POST", "/local/remove-device");
@@ -221,6 +243,31 @@ async fn actions_change_state_and_send_commands() {
         *f.commands.lock().unwrap(),
         [AppCommand::RestartElevated, AppCommand::Quit]
     );
+
+    // /local/action: หยุดชั่วคราว (state โดยตรง) / คำสั่งของ main thread / ข้ามเวอร์ชัน
+    let mut r = Req::new("POST", "/local/action");
+    r.body = r#"{"SetPaused":true}"#;
+    assert_eq!(call(&f.app, r).await.0, StatusCode::NO_CONTENT);
+    assert!(f.state.snapshot().paused);
+    let mut r = Req::new("POST", "/local/action");
+    r.body = r#"{"Command":{"SetAutostart":true}}"#;
+    assert_eq!(call(&f.app, r).await.0, StatusCode::NO_CONTENT);
+    let mut r = Req::new("POST", "/local/action");
+    r.body = r#"{"Command":"CheckUpdate"}"#;
+    assert_eq!(call(&f.app, r).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        f.commands.lock().unwrap()[2..],
+        [AppCommand::SetAutostart(true), AppCommand::CheckUpdate]
+    );
+    f.state.update_view(|u| u.available = Some("9.0.0".into()));
+    let mut r = Req::new("POST", "/local/action");
+    r.body = r#""SkipUpdate""#;
+    assert_eq!(call(&f.app, r).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(f.state.snapshot().update.available, None);
+    assert_eq!(f.state.skipped_version().as_deref(), Some("9.0.0"));
+    let mut r = Req::new("POST", "/local/action");
+    r.body = r#"{"Bogus":1}"#;
+    assert_eq!(call(&f.app, r).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -316,7 +363,7 @@ async fn client_roundtrip_over_tcp() {
         assert_ne!(snap2.pin, snap.pin);
         c.set_settings(SettingsPatch {
             allow_audio: Some(false),
-            run_as_admin: None,
+            ..Default::default()
         })
         .unwrap();
         assert!(!st.settings().allow_audio);

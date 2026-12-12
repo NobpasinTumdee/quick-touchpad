@@ -10,29 +10,43 @@
 use crate::config::{APP_VERSION, AUDIO_MAX_LISTENERS, LAST_SEEN_WRITE_INTERVAL_SECS, MAX_DEVICES};
 use crate::i18n;
 use crate::netinfo::{self, NetAddr};
-use crate::pairing::{self, Pairing, PinResult};
-use crate::store::{self, Data, Device, Loaded, Settings};
+use crate::pairing::{self, Finish, PairMode, Pairing, StartError, Started};
+use crate::store::{self, Data, Device, DeviceKey, Loaded, Settings};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 
 pub use crate::control::{DeviceView, IpView, Notice, ServerStatus, Snapshot};
 
-/// ผลของ `POST /api/pair`
+/// ผลของ `POST /api/pair/start`
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PairOutcome {
+pub enum PairStartOutcome {
+    Started(Started),
+    /// หน้าต่างโปรแกรมไม่ได้เปิดอยู่ (S5)
+    Closed,
+    Locked,
+    /// public key ใช้ไม่ได้
+    BadRequest,
+    /// OS RNG ใช้ไม่ได้
+    Internal,
+}
+
+/// ผลของ `POST /api/pair/finish`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairFinishOutcome {
     Paired {
-        token: String,
         device_id: String,
+        proof_s: [u8; 64],
     },
-    WrongPin {
+    Wrong {
         attempts_left: u32,
     },
     Locked,
-    BadRequest,
-    /// สุ่ม token ไม่ได้ (OS RNG เสีย)
+    Closed,
+    /// `pair_id` ไม่มี / หมดอายุ — มือถือเริ่มใหม่
+    Expired,
     Internal,
 }
 
@@ -47,8 +61,14 @@ struct Inner {
     listening: HashMap<String, usize>,
     status: ServerStatus,
     notice: Option<Notice>,
+    /// "หยุดรับคำสั่งชั่วคราว" — ไม่บันทึกลงไฟล์ (เปิดโปรแกรมใหม่ = ไม่หยุด)
+    paused: bool,
+    autostart: crate::control::AutostartView,
+    update: crate::control::UpdateView,
+    mdns_ok: bool,
     /// รายการ IP ล่าสุด (อัปเดตเฉพาะตอนมีหน้าต่างเปิด)
     net: Vec<NetAddr>,
+    net_flags: std::collections::HashMap<String, crate::netinfo::AdapterFlags>,
 }
 
 /// สถานะกลาง — ใช้ผ่าน `Arc<AppState>`
@@ -68,6 +88,8 @@ pub struct AppState {
     ws_limit: usize,
     audio_count: AtomicUsize,
     elevated: bool,
+    /// เปิดรับการจับคู่ตลอด (โหมด `--headless` ซึ่งไม่มีหน้าต่าง)
+    pairing_always: AtomicBool,
 }
 
 fn unix_now() -> u64 {
@@ -112,7 +134,12 @@ impl AppState {
                 listening: HashMap::new(),
                 status: ServerStatus::Starting,
                 notice,
+                paused: false,
+                autostart: Default::default(),
+                update: Default::default(),
+                mdns_ok: false,
                 net: Vec::new(),
+                net_flags: Default::default(),
             }),
             data_path,
             pc_name,
@@ -125,6 +152,7 @@ impl AppState {
             ws_limit,
             audio_count: AtomicUsize::new(0),
             elevated: crate::elevation::is_elevated(),
+            pairing_always: AtomicBool::new(false),
         })
     }
 
@@ -198,6 +226,12 @@ impl AppState {
             server_status: inner.status.clone(),
             port: inner.data.port,
             pin: inner.pairing.pin().to_string(),
+            qr_secret: crate::crypto::b64(inner.pairing.qr_secret()),
+            pairing_open: self.pairing_open(),
+            paused: inner.paused,
+            autostart: inner.autostart,
+            update: inner.update.clone(),
+            mdns_ok: inner.mdns_ok,
             locked: inner.pairing.is_locked(),
             attempts_left: inner.pairing.attempts_left(),
             preferred_ip: inner.data.preferred_ip.clone(),
@@ -209,12 +243,15 @@ impl AppState {
                     label: a.adapter.clone(),
                     is_vpn: a.is_vpn(),
                     preferred: Some(a.ip) == chosen,
+                    dhcp: inner.net_flags.get(&a.adapter).is_some_and(|f| f.dhcp),
+                    public_network: inner.net_flags.get(&a.adapter).is_some_and(|f| f.public),
                 })
                 .collect(),
             devices: inner
                 .data
                 .devices
                 .iter()
+                .filter(|d| d.usable())
                 .map(|d| DeviceView {
                     id: d.id.clone(),
                     name: d.name.clone(),
@@ -257,9 +294,116 @@ impl AppState {
         self.notify();
     }
 
+    /// DHCP / ประเภทเครือข่ายของแต่ละ adapter
+    pub fn set_net_flags(
+        &self,
+        flags: std::collections::HashMap<String, crate::netinfo::AdapterFlags>,
+    ) {
+        if self.change(|i| std::mem::replace(&mut i.net_flags, flags.clone()) != flags) {
+            self.notify();
+        }
+    }
+
+    /// รายการ IP ล่าสุด (สำหรับทดสอบ mDNS)
+    pub fn net(&self) -> Vec<NetAddr> {
+        self.lock().net.clone()
+    }
+
+    /// หน้าต่างเปิด/ปิด — เปิดอยู่เท่านั้นที่จับคู่ได้ (S5)
     pub fn set_window_open(&self, open: bool) {
-        self.window_open
-            .send_if_modified(|v| std::mem::replace(v, open) != open);
+        if self
+            .window_open
+            .send_if_modified(|v| std::mem::replace(v, open) != open)
+        {
+            self.notify();
+        }
+    }
+
+    /// เปิดรับการจับคู่ตลอด (โหมด headless)
+    pub fn set_pairing_always(&self, on: bool) {
+        self.pairing_always.store(on, Ordering::Release);
+        self.notify();
+    }
+
+    /// รับการจับคู่ได้ตอนนี้ไหม
+    pub fn pairing_open(&self) -> bool {
+        self.pairing_always.load(Ordering::Acquire) || *self.window_open.borrow()
+    }
+
+    // ---------- เปิดพร้อม Windows / อัปเดต / mDNS ----------
+
+    pub fn set_autostart(&self, v: crate::control::AutostartView) {
+        if self.change(|i| std::mem::replace(&mut i.autostart, v) != v) {
+            self.notify();
+        }
+    }
+
+    pub fn autostart(&self) -> crate::control::AutostartView {
+        self.lock().autostart
+    }
+
+    /// แก้สถานะอัปเดต (notify เมื่อเปลี่ยนจริง)
+    pub fn update_view(&self, f: impl FnOnce(&mut crate::control::UpdateView)) {
+        let changed = self.change(|i| {
+            let before = i.update.clone();
+            f(&mut i.update);
+            i.update != before
+        });
+        if changed {
+            self.notify();
+        }
+    }
+
+    pub fn update_state(&self) -> crate::control::UpdateView {
+        self.lock().update.clone()
+    }
+
+    pub fn set_mdns_ok(&self, ok: bool) {
+        if self.change(|i| std::mem::replace(&mut i.mdns_ok, ok) != ok) {
+            self.notify();
+        }
+    }
+
+    /// ทำงานกับ Inner ใต้ lock แล้วปล่อย lock ก่อนผู้เรียก notify
+    fn change(&self, f: impl FnOnce(&mut Inner) -> bool) -> bool {
+        let mut inner = self.lock();
+        f(&mut inner)
+    }
+
+    /// ข้ามเวอร์ชันที่พบ (บันทึกลงไฟล์) แล้วซ่อนจากสถานะอัปเดต
+    pub fn skip_update(&self) {
+        {
+            let mut inner = self.lock();
+            let Some(v) = inner.update.available.take() else {
+                return;
+            };
+            inner.update.release_url = None;
+            inner.data.skipped_version = Some(v);
+            self.persist(&mut inner);
+        }
+        self.notify();
+    }
+
+    /// เวอร์ชันที่ผู้ใช้กดข้ามไว้
+    pub fn skipped_version(&self) -> Option<String> {
+        self.lock().data.skipped_version.clone()
+    }
+
+    // ---------- หยุดรับคำสั่งชั่วคราว ----------
+
+    pub fn paused(&self) -> bool {
+        self.lock().paused
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        {
+            let mut inner = self.lock();
+            if inner.paused == paused {
+                return;
+            }
+            inner.paused = paused;
+        }
+        self.notify();
     }
 
     pub fn subscribe_window_open(&self) -> watch::Receiver<bool> {
@@ -328,28 +472,61 @@ impl AppState {
         self.notify();
     }
 
-    /// จับคู่ด้วย PIN (ไม่มีการหน่วงเวลาในนี้ — ทำที่ HTTP handler)
-    pub fn try_pair(&self, pin: &str, user_agent: &str) -> PairOutcome {
+    /// `pair/start` (ไม่มีการหน่วงเวลาในนี้ — ทำที่ HTTP handler)
+    pub fn pair_start(&self, cpk: &[u8; 32]) -> PairStartOutcome {
+        if !self.pairing_open() {
+            return PairStartOutcome::Closed;
+        }
+        match self.lock().pairing.start(cpk) {
+            Ok(st) => PairStartOutcome::Started(st),
+            Err(StartError::Locked) => PairStartOutcome::Locked,
+            Err(StartError::BadKey) => PairStartOutcome::BadRequest,
+            Err(StartError::Internal) => PairStartOutcome::Internal,
+        }
+    }
+
+    /// `pair/finish` — ถูกต้อง → เพิ่มอุปกรณ์ (กุญแจเข้ารหัส DPAPI ตอนบันทึก)
+    pub fn pair_finish(
+        &self,
+        pair_id: &str,
+        mode: PairMode,
+        proof_c: &[u8; 64],
+        user_agent: &str,
+    ) -> PairFinishOutcome {
+        if !self.pairing_open() {
+            // หน้าต่างปิดระหว่างจับคู่: proof_c ของ session นี้อาจถูกดักไปเดา PIN ได้ → เปลี่ยน PIN/QR
+            let rotated = self.lock().pairing.discard(pair_id);
+            if rotated {
+                self.notify();
+            }
+            return PairFinishOutcome::Closed;
+        }
         let outcome = {
             let mut inner = self.lock();
-            match inner.pairing.try_pin(pin) {
-                PinResult::Malformed => PairOutcome::BadRequest,
-                PinResult::Locked => PairOutcome::Locked,
-                PinResult::Wrong { attempts_left } => PairOutcome::WrongPin { attempts_left },
-                PinResult::Accepted => self.add_device(&mut inner, user_agent),
+            match inner.pairing.finish(pair_id, mode, proof_c) {
+                Finish::Expired => return PairFinishOutcome::Expired,
+                Finish::Locked => PairFinishOutcome::Locked,
+                Finish::Wrong { attempts_left } => PairFinishOutcome::Wrong { attempts_left },
+                Finish::Accepted { key, proof_s } => {
+                    match self.add_device(&mut inner, key, user_agent) {
+                        Some(device_id) => PairFinishOutcome::Paired { device_id, proof_s },
+                        None => PairFinishOutcome::Internal,
+                    }
+                }
             }
         };
-        if !matches!(outcome, PairOutcome::BadRequest) {
-            self.notify();
-        }
+        self.notify();
         outcome
     }
 
-    fn add_device(&self, inner: &mut Inner, user_agent: &str) -> PairOutcome {
-        let (Some(token), Some(device_id)) = (pairing::new_token(), pairing::new_device_id())
-        else {
-            return PairOutcome::Internal;
-        };
+    fn add_device(&self, inner: &mut Inner, key: [u8; 32], user_agent: &str) -> Option<String> {
+        let mut device_id = pairing::new_device_id()?;
+        for _ in 0..8 {
+            if !inner.data.devices.iter().any(|d| d.id == device_id) {
+                break;
+            }
+            device_id = pairing::new_device_id()?;
+        }
         let base = pairing::base_name_from_user_agent(user_agent, i18n::t().default_device_name);
         let name =
             pairing::unique_device_name(base, inner.data.devices.iter().map(|d| d.name.as_str()));
@@ -375,7 +552,7 @@ impl AppState {
         inner.data.devices.push(Device {
             id: device_id.clone(),
             name,
-            token: token.clone(),
+            key: Some(DeviceKey::Plain(key)),
             paired_at: now,
             last_seen: now,
         });
@@ -383,23 +560,25 @@ impl AppState {
         if evicted {
             self.bump_devices();
         }
-        PairOutcome::Paired { token, device_id }
+        Some(device_id)
     }
 
-    /// หา device id จาก token (เทียบแบบ constant-time กับทุกอุปกรณ์ ไม่หยุดกลางทาง)
-    pub fn device_by_token(&self, token: &str) -> Option<String> {
-        let inner = self.lock();
-        let mut found = None;
-        for d in &inner.data.devices {
-            if pairing::ct_eq(d.token.as_bytes(), token.as_bytes()) && found.is_none() {
-                found = Some(d.id.clone());
-            }
-        }
-        found
+    /// กุญแจ `K` ของอุปกรณ์ (device id ไม่ใช่ความลับ — การยืนยันตัวตนใช้ challenge/response)
+    pub fn device_key(&self, id: &str) -> Option<[u8; 32]> {
+        self.lock()
+            .data
+            .devices
+            .iter()
+            .find(|d| d.id == id)
+            .and_then(Device::key)
     }
 
     pub fn device_exists(&self, id: &str) -> bool {
-        self.lock().data.devices.iter().any(|d| d.id == id)
+        self.lock()
+            .data
+            .devices
+            .iter()
+            .any(|d| d.id == id && d.usable())
     }
 
     /// อัปเดต last_seen (เขียนไฟล์เฉพาะเมื่อค่าเดิมเก่ากว่า `LAST_SEEN_WRITE_INTERVAL_SECS`)
@@ -571,78 +750,124 @@ impl Drop for OnlineGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::{KeyPair, proof_client, transcript};
 
     fn state() -> Arc<AppState> {
-        AppState::new(
+        let s = AppState::new(
             Loaded {
                 data: Data::default(),
                 backup: None,
             },
             None,
             "TEST-PC".into(),
-        )
+        );
+        s.set_window_open(true);
+        s
+    }
+
+    /// จับคู่แบบ PIN ผ่าน AppState — คืน (device_id, K ฝั่งมือถือ)
+    fn pair(s: &AppState, ua: &str) -> (String, [u8; 32]) {
+        let kp = KeyPair::random().unwrap();
+        let PairStartOutcome::Started(st) = s.pair_start(&kp.public) else {
+            panic!("start failed")
+        };
+        let t = transcript(&kp.public, &st.spk, &st.sn);
+        let pin = s.snapshot().pin;
+        let proof = proof_client(pin.as_bytes(), &t);
+        let PairFinishOutcome::Paired { device_id, .. } =
+            s.pair_finish(&st.pair_id, PairMode::Pin, &proof, ua)
+        else {
+            panic!("finish failed")
+        };
+        let k = crate::crypto::device_key(&kp.shared(&st.spk).unwrap(), &t);
+        (device_id, k)
     }
 
     #[test]
     fn pair_then_lookup_and_remove() {
         let s = state();
         let pin = s.snapshot().pin;
-        let PairOutcome::Paired { token, device_id } = s.try_pair(&pin, "iPhone") else {
-            panic!("pair failed")
-        };
+        let qr = s.snapshot().qr_secret;
+        let (id, k) = pair(&s, "iPhone");
         assert_ne!(s.snapshot().pin, pin);
-        assert_eq!(s.device_by_token(&token), Some(device_id.clone()));
-        assert_eq!(s.device_by_token("nope"), None);
-        assert_eq!(s.device_by_token(&"0".repeat(64)), None);
+        assert_ne!(s.snapshot().qr_secret, qr);
+        assert_eq!(s.device_key(&id), Some(k), "PC และมือถือได้ K เดียวกัน");
+        assert_eq!(s.device_key("nope"), None);
         let mut rx = s.subscribe_devices();
-        s.remove_device(&device_id);
+        s.remove_device(&id);
         assert!(rx.has_changed().unwrap());
         rx.mark_unchanged();
         let v = s.version();
         s.remove_device("not-there");
         assert_eq!(s.version(), v, "ไม่มีอะไรเปลี่ยน → version เดิม");
-        assert_eq!(s.device_by_token(&token), None);
+        assert_eq!(s.device_key(&id), None);
         assert!(s.snapshot().devices.is_empty());
+    }
+
+    #[test]
+    fn pairing_only_while_window_open() {
+        let s = state();
+        s.set_window_open(false);
+        assert!(!s.snapshot().pairing_open);
+        let kp = KeyPair::random().unwrap();
+        assert_eq!(s.pair_start(&kp.public), PairStartOutcome::Closed);
+        assert_eq!(
+            s.pair_finish("x", PairMode::Pin, &[0; 64], ""),
+            PairFinishOutcome::Closed
+        );
+        s.set_pairing_always(true);
+        assert!(matches!(
+            s.pair_start(&kp.public),
+            PairStartOutcome::Started(_)
+        ));
+        s.set_pairing_always(false);
+        s.set_window_open(true);
+        assert!(s.snapshot().pairing_open);
+        // หน้าต่างปิดระหว่าง start → finish ถูกปฏิเสธ
+        let PairStartOutcome::Started(st) = s.pair_start(&kp.public) else {
+            panic!()
+        };
+        s.set_window_open(false);
+        assert_eq!(
+            s.pair_finish(&st.pair_id, PairMode::Pin, &[0; 64], ""),
+            PairFinishOutcome::Closed
+        );
     }
 
     #[test]
     fn locked_until_regenerated() {
         let s = state();
         for left in (1..5).rev() {
-            assert_eq!(s.try_pair("xxxx", ""), PairOutcome::BadRequest);
-            let wrong = if s.snapshot().pin == "0000" {
-                "0001"
-            } else {
-                "0000"
+            let kp = KeyPair::random().unwrap();
+            let PairStartOutcome::Started(st) = s.pair_start(&kp.public) else {
+                panic!()
             };
             assert_eq!(
-                s.try_pair(wrong, ""),
-                PairOutcome::WrongPin {
+                s.pair_finish(&st.pair_id, PairMode::Pin, &[0; 64], ""),
+                PairFinishOutcome::Wrong {
                     attempts_left: left
                 }
             );
         }
-        let wrong = if s.snapshot().pin == "0000" {
-            "0001"
-        } else {
-            "0000"
+        let kp = KeyPair::random().unwrap();
+        let PairStartOutcome::Started(st) = s.pair_start(&kp.public) else {
+            panic!()
         };
-        assert_eq!(s.try_pair(wrong, ""), PairOutcome::Locked);
-        let pin = s.snapshot().pin;
-        assert_eq!(s.try_pair(&pin, ""), PairOutcome::Locked);
+        assert_eq!(
+            s.pair_finish(&st.pair_id, PairMode::Pin, &[0; 64], ""),
+            PairFinishOutcome::Locked
+        );
+        assert_eq!(s.pair_start(&kp.public), PairStartOutcome::Locked);
         assert!(s.snapshot().locked);
         s.regenerate_pin();
-        let pin = s.snapshot().pin;
-        assert!(matches!(s.try_pair(&pin, ""), PairOutcome::Paired { .. }));
+        pair(&s, "");
     }
 
     #[test]
     fn names_are_unique() {
         let s = state();
-        for _ in 0..2 {
-            let pin = s.snapshot().pin;
-            s.try_pair(&pin, "Mozilla/5.0 (iPhone)");
-        }
+        pair(&s, "Mozilla/5.0 (iPhone)");
+        pair(&s, "Mozilla/5.0 (iPhone)");
         let names: Vec<_> = s.snapshot().devices.into_iter().map(|d| d.name).collect();
         assert_eq!(names, ["iPhone", "iPhone 2"]);
     }
@@ -668,12 +893,9 @@ mod tests {
     #[test]
     fn online_guard_tracks_connections() {
         let s = state();
-        let pin = s.snapshot().pin;
-        let PairOutcome::Paired { device_id, .. } = s.try_pair(&pin, "") else {
-            panic!()
-        };
-        let g1 = s.go_online(&device_id);
-        let g2 = s.go_online(&device_id);
+        let (id, _) = pair(&s, "");
+        let g1 = s.go_online(&id);
+        let g2 = s.go_online(&id);
         assert!(s.snapshot().devices[0].online);
         drop(g1);
         assert!(s.snapshot().devices[0].online);
@@ -708,6 +930,11 @@ mod tests {
         let v2 = s.version();
         s.update_settings(|st| st.allow_audio = false);
         assert_eq!(s.version(), v2, "ค่าเดิม → ไม่ notify");
+        s.set_paused(true);
+        assert!(s.version() > v2 && s.snapshot().paused);
+        let v3 = s.version();
+        s.set_paused(true);
+        assert_eq!(s.version(), v3);
     }
 
     #[test]
@@ -733,11 +960,8 @@ mod tests {
     #[test]
     fn listening_guard_and_audio_slots() {
         let s = state();
-        let pin = s.snapshot().pin;
-        let PairOutcome::Paired { device_id, .. } = s.try_pair(&pin, "") else {
-            panic!()
-        };
-        let g = s.go_listening(&device_id);
+        let (id, _) = pair(&s, "");
+        let g = s.go_listening(&id);
         assert!(s.snapshot().devices[0].listening_audio);
         assert_eq!(s.snapshot().listening_count(), 1);
         drop(g);
@@ -751,19 +975,18 @@ mod tests {
     }
 
     #[test]
-    fn persists_to_disk() {
+    fn persists_to_disk_with_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.json");
         let s = AppState::new(store::load(&path), Some(path.clone()), "PC".into());
-        let pin = s.snapshot().pin;
-        assert!(matches!(
-            s.try_pair(&pin, "Android"),
-            PairOutcome::Paired { .. }
-        ));
+        s.set_window_open(true);
+        let (id, k) = pair(&s, "Android");
         s.set_preferred_ip(Some("10.0.0.5".into()));
         let loaded = store::load(&path);
         assert_eq!(loaded.data.devices.len(), 1);
         assert_eq!(loaded.data.devices[0].name, "Android");
+        assert_eq!(loaded.data.devices[0].key(), Some(k));
+        assert_eq!(loaded.data.devices[0].id, id);
         assert_eq!(loaded.data.preferred_ip.as_deref(), Some("10.0.0.5"));
     }
 }

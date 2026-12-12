@@ -1,0 +1,12 @@
+[package]
+name = "qt-sign"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "เครื่องมือของผู้ดูแล: สร้างคีย์ / เซ็นไฟล์อัปเดตด้วย minisign (ไม่ได้ build เข้า exe)"
+
+# แยกจาก workspace ของโปรแกรมหลัก — dependency ของเครื่องมือนี้ไม่เข้า exe
+[workspace]
+
+[dependencies]
+minisign = "0.7"

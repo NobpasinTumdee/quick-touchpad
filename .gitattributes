@@ -1,0 +1,3 @@
+# ไฟล์ที่ vendor มาต้องตรงกับ SHA-256 ใน docs/SECURITY.md ทุกไบต์ — ห้ามแปลง line ending
+web/vendor/** -text
+tests/vectors/** -text

@@ -24,11 +24,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, HICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+    GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU, LR_DEFAULTCOLOR, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetMenuDefaultItem,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 /// ไอคอนหลายขนาด (สร้างด้วย `scripts/make-icon.ps1`)
@@ -65,14 +65,17 @@ pub enum MenuItem {
         text: String,
         bold: bool,
     },
-    /// มีเครื่องหมายถูกหน้ารายการ
+    /// มีเครื่องหมายถูกหน้ารายการ (`enabled: false` = สีเทา กดไม่ได้)
     Check {
         id: u32,
         text: String,
         checked: bool,
+        enabled: bool,
     },
     /// ข้อความ (กดไม่ได้)
     Label(String),
+    /// เมนูย่อย ▸
+    Submenu(String, Vec<MenuItem>),
     Separator,
 }
 
@@ -94,6 +97,12 @@ impl TrayPoster {
             AppCommand::ShowWindow => 0,
             AppCommand::RestartElevated => 1,
             AppCommand::Quit => 2,
+            AppCommand::SetAutostart(false) => 3,
+            AppCommand::SetAutostart(true) => 4,
+            AppCommand::RefreshAutostart => 5,
+            AppCommand::CheckUpdate => 6,
+            AppCommand::InstallUpdate => 7,
+            AppCommand::OpenReleasePage => 8,
         };
         self.post(WM_APP_COMMAND, code);
     }
@@ -136,6 +145,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let c = match wparam {
                 0 => AppCommand::ShowWindow,
                 1 => AppCommand::RestartElevated,
+                3 => AppCommand::SetAutostart(false),
+                4 => AppCommand::SetAutostart(true),
+                5 => AppCommand::RefreshAutostart,
+                6 => AppCommand::CheckUpdate,
+                7 => AppCommand::InstallUpdate,
+                8 => AppCommand::OpenReleasePage,
                 _ => AppCommand::Quit,
             };
             push(RawEvent::Event(TrayEvent::Command(c)));
@@ -195,10 +210,176 @@ fn load_icon() -> HICON {
     }
 }
 
+/// สร้าง HMENU จากรายการ (รวมเมนูย่อย) — null ถ้าสร้างไม่ได้
+///
+/// SAFETY: เรียกบน thread ของ tray; ผู้เรียกต้อง `DestroyMenu` ผลลัพธ์
+unsafe fn build_menu(items: &[MenuItem]) -> HMENU {
+    // SAFETY: ดูเงื่อนไขของฟังก์ชัน; สตริงมีชีวิตจนกว่า AppendMenuW จะคัดลอกไป
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return menu;
+        }
+        for item in items {
+            match item {
+                MenuItem::Action { id, text, bold } => {
+                    let t = wide(text);
+                    AppendMenuW(menu, MF_STRING, *id as usize, t.as_ptr());
+                    if *bold {
+                        SetMenuDefaultItem(menu, *id, 0);
+                    }
+                }
+                MenuItem::Check {
+                    id,
+                    text,
+                    checked,
+                    enabled,
+                } => {
+                    let t = wide(text);
+                    let mut flags = MF_STRING;
+                    if *checked {
+                        flags |= MF_CHECKED;
+                    }
+                    if !*enabled {
+                        flags |= MF_GRAYED;
+                    }
+                    AppendMenuW(menu, flags, *id as usize, t.as_ptr());
+                }
+                MenuItem::Label(text) => {
+                    let t = wide(text);
+                    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, t.as_ptr());
+                }
+                MenuItem::Submenu(text, children) => {
+                    let sub = build_menu(children);
+                    if !sub.is_null() {
+                        let t = wide(text);
+                        AppendMenuW(menu, MF_STRING | MF_POPUP, sub as usize, t.as_ptr());
+                    }
+                }
+                MenuItem::Separator => {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                }
+            }
+        }
+        menu
+    }
+}
+
+/// ไอคอนสีเทาจางสร้างจากไอคอนปกติตอนรัน (ไม่ต้องมีไฟล์ไอคอนแยก)
+fn load_gray_icon() -> HICON {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    // SAFETY: GetSystemMetrics ไม่มีผลข้างเคียง
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 256) as u32;
+    let Some((_, png)) = pick_icon(ICON_ICO, size) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(img) = eframe::icon_data::from_png_bytes(png) else {
+        return std::ptr::null_mut();
+    };
+    let (w, h) = (img.width as i32, img.height as i32);
+    if img.rgba.len() != (w * h * 4) as usize {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: สร้าง DIB 32-bit top-down ขนาด w×h แล้วเขียน BGRA ลงไปไม่เกินขนาด; ลบ bitmap หลังสร้างไอคอน
+    unsafe {
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(
+            std::ptr::null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if color.is_null() || bits.is_null() {
+            return std::ptr::null_mut();
+        }
+        let out = std::slice::from_raw_parts_mut(bits.cast::<u8>(), img.rgba.len());
+        for (src, dst) in img
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0)
+        {
+            let luma =
+                (u32::from(src[0]) * 30 + u32::from(src[1]) * 59 + u32::from(src[2]) * 11) / 100;
+            let g = (luma * 6 / 10 + 60).min(255) as u8;
+            let a = (u32::from(src[3]) * 7 / 10) as u8;
+            *dst = [g, g, g, a];
+        }
+        let mask_bytes = vec![0u8; (((w + 15) / 16) * 2 * h) as usize];
+        let mask = CreateBitmap(w, h, 1, 1, mask_bytes.as_ptr().cast());
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(color);
+        if !mask.is_null() {
+            DeleteObject(mask);
+        }
+        icon
+    }
+}
+
+/// คัดลอกข้อความลง clipboard — `false` ถ้าไม่สำเร็จ
+pub fn copy_to_clipboard(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    let w = wide(text);
+    let bytes = w.len() * 2;
+    // SAFETY: จองหน่วยความจำ global ขนาดพอดี คัดลอก UTF-16 (ปิดท้าย 0) แล้วยกให้ clipboard
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let mut ok = false;
+        if EmptyClipboard() != 0 {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if !h.is_null() {
+                let p = GlobalLock(h);
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), p.cast::<u8>(), bytes);
+                    GlobalUnlock(h);
+                    ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
+                }
+                if !ok {
+                    windows_sys::Win32::Foundation::GlobalFree(h);
+                }
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
 /// tray icon + hidden window (ใช้บน main thread เท่านั้น)
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
+    /// ไอคอนสีเทา (สร้างเมื่อใช้ครั้งแรก)
+    gray_icon: HICON,
+    paused_icon: bool,
     tip: String,
     added: bool,
     quit: bool,
@@ -249,6 +430,8 @@ impl Tray {
         let mut tray = Self {
             hwnd,
             icon: load_icon(),
+            gray_icon: std::ptr::null_mut(),
+            paused_icon: false,
             tip: tip.to_string(),
             added: false,
             quit: false,
@@ -279,7 +462,11 @@ impl Tray {
         let mut d = self.data();
         d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         d.uCallbackMessage = WM_TRAY;
-        d.hIcon = self.icon;
+        d.hIcon = if self.paused_icon && !self.gray_icon.is_null() {
+            self.gray_icon
+        } else {
+            self.icon
+        };
         copy_wide(&mut d.szTip, &self.tip);
         // SAFETY: d ถูกเติมครบตาม uFlags
         self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &d) } != 0;
@@ -316,40 +503,13 @@ impl Tray {
         }
     }
 
-    /// เปิดเมนูที่ตำแหน่งเมาส์ — คืน id ของรายการที่เลือก
+    /// เปิดเมนูที่ตำแหน่งเมาส์ — คืน id ของรายการที่เลือก (เมนูสร้างใหม่ทุกครั้งจากสถานะล่าสุด)
     pub fn popup_menu(&self, items: &[MenuItem]) -> Option<u32> {
-        // SAFETY: สร้าง/ใช้/ทำลายเมนูภายในฟังก์ชันนี้; สตริงมีชีวิตจนกว่า AppendMenuW จะคัดลอกไป
+        // SAFETY: สร้าง/ใช้/ทำลายเมนูภายในฟังก์ชันนี้ (DestroyMenu ทำลายเมนูย่อยให้ด้วย)
         unsafe {
-            let menu = CreatePopupMenu();
+            let menu = build_menu(items);
             if menu.is_null() {
                 return None;
-            }
-            for item in items {
-                match item {
-                    MenuItem::Action { id, text, bold } => {
-                        let t = wide(text);
-                        AppendMenuW(menu, MF_STRING, *id as usize, t.as_ptr());
-                        if *bold {
-                            SetMenuDefaultItem(menu, *id, 0);
-                        }
-                    }
-                    MenuItem::Check { id, text, checked } => {
-                        let t = wide(text);
-                        let flags = if *checked {
-                            MF_STRING | MF_CHECKED
-                        } else {
-                            MF_STRING
-                        };
-                        AppendMenuW(menu, flags, *id as usize, t.as_ptr());
-                    }
-                    MenuItem::Label(text) => {
-                        let t = wide(text);
-                        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, t.as_ptr());
-                    }
-                    MenuItem::Separator => {
-                        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                    }
-                }
             }
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
@@ -368,6 +528,47 @@ impl Tray {
             PostMessageW(self.hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
             u32::try_from(chosen).ok().filter(|&id| id != 0)
+        }
+    }
+
+    /// ไอคอนสีเทาตอน "หยุดรับคำสั่งชั่วคราว" (`false` = ไอคอนปกติ)
+    pub fn set_paused_icon(&mut self, paused: bool) {
+        if self.paused_icon == paused {
+            return;
+        }
+        if paused && self.gray_icon.is_null() {
+            self.gray_icon = load_gray_icon();
+        }
+        let icon = if paused && !self.gray_icon.is_null() {
+            self.gray_icon
+        } else {
+            self.icon
+        };
+        self.paused_icon = paused;
+        let mut d = self.data();
+        d.uFlags = NIF_ICON;
+        d.hIcon = icon;
+        // SAFETY: d ถูกเติมครบตาม uFlags
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+    }
+
+    /// กล่องยืนยัน ใช่/ไม่ (modal ต่อ hidden window ของ tray)
+    pub fn confirm(&self, title: &str, text: &str) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MessageBoxW,
+        };
+        let (t, c) = (wide(text), wide(title));
+        // SAFETY: สตริงปิดท้ายด้วย 0 และมีชีวิตตลอดการเรียก
+        unsafe {
+            SetForegroundWindow(self.hwnd);
+            MessageBoxW(
+                self.hwnd,
+                t.as_ptr(),
+                c.as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+            ) == IDYES
         }
     }
 
@@ -409,10 +610,20 @@ impl Tray {
                         self.added = true;
                         self.remove();
                         let old = std::mem::replace(&mut self.icon, load_icon());
-                        if !old.is_null() {
-                            // SAFETY: icon เก่าเป็นของเราและไม่ถูกใช้แล้ว
-                            unsafe {
-                                DestroyIcon(old);
+                        let old_gray = std::mem::replace(
+                            &mut self.gray_icon,
+                            if self.paused_icon {
+                                load_gray_icon()
+                            } else {
+                                std::ptr::null_mut()
+                            },
+                        );
+                        for old in [old, old_gray] {
+                            if !old.is_null() {
+                                // SAFETY: icon เก่าเป็นของเราและไม่ถูกใช้แล้ว
+                                unsafe {
+                                    DestroyIcon(old);
+                                }
                             }
                         }
                         self.add();
@@ -439,6 +650,9 @@ impl Drop for Tray {
         unsafe {
             if !self.icon.is_null() {
                 DestroyIcon(self.icon);
+            }
+            if !self.gray_icon.is_null() {
+                DestroyIcon(self.gray_icon);
             }
             DestroyWindow(self.hwnd);
         }

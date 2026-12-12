@@ -99,6 +99,45 @@ mod imp {
         }
     }
 
+    /// รัน exe ตัวเองแบบ elevated แล้วรอจนจบ — คืน exit code (UAC ถูกยกเลิก → `Cancelled`)
+    pub fn run_elevated_and_wait(params: &str) -> Result<u32, RelaunchError> {
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE};
+        use windows_sys::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        let exe = std::env::current_exe().map_err(|e| RelaunchError::Failed(e.to_string()))?;
+        let exe = wide(&exe.to_string_lossy());
+        let verb = wide("runas");
+        let params = wide(params);
+        // SAFETY: SHELLEXECUTEINFOW เป็น POD ค่าศูนย์ใช้ได้
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = exe.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_HIDE;
+        // SAFETY: สตริงมีชีวิตจนจบการเรียก
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            // SAFETY: อ่าน error ของ thread นี้
+            let err = unsafe { GetLastError() };
+            return Err(if err == ERROR_CANCELLED {
+                RelaunchError::Cancelled
+            } else {
+                RelaunchError::Failed(std::io::Error::from_raw_os_error(err as i32).to_string())
+            });
+        }
+        let Some(h) = OwnedHandle::new(info.hProcess) else {
+            return Err(RelaunchError::Failed("no process handle".into()));
+        };
+        let mut code = 1u32;
+        // SAFETY: handle ของโปรเซสลูกที่ถูกต้อง
+        unsafe {
+            WaitForSingleObject(h.0, INFINITE);
+            GetExitCodeProcess(h.0, &mut code);
+        }
+        Ok(code)
+    }
+
     pub fn wait_for_pid(pid: u32, timeout: Duration) -> bool {
         // SAFETY: เปิด handle แบบ SYNCHRONIZE อย่างเดียว; ล้มเหลว = โปรเซสไม่มีแล้ว
         let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
@@ -137,6 +176,12 @@ pub fn is_elevated() -> bool {
 /// `params` = command line ของโปรเซสใหม่ (ดู [`relaunch_args`])
 pub fn relaunch_elevated(params: &str) -> Result<(), RelaunchError> {
     imp::relaunch_elevated(params)
+}
+
+/// รัน exe ตัวเองแบบ elevated (UAC) แล้วรอ exit code
+#[cfg(windows)]
+pub fn run_elevated_and_wait(params: &str) -> Result<u32, RelaunchError> {
+    imp::run_elevated_and_wait(params)
 }
 
 /// รอให้โปรเซส `pid` ปิด (สูงสุด `timeout`) — คืน `true` ถ้าปิดแล้ว / ไม่มีอยู่แล้ว

@@ -130,6 +130,10 @@ impl LocalClient {
     pub fn quit(&self) -> Result<(), ClientError> {
         self.post("/local/quit", None)
     }
+
+    pub fn action(&self, a: crate::control::LocalAction) -> Result<(), ClientError> {
+        self.post("/local/action", serde_json::to_value(a).ok())
+    }
 }
 
 /// เปิด exe ซ้ำแล้วพอร์ตไม่ว่าง: ขอให้ตัวที่รันอยู่เปิดหน้าต่าง

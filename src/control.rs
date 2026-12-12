@@ -22,7 +22,7 @@ pub const SHOW_HEADER: &str = "x-quick-touchpad";
 pub const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// คำสั่งที่ต้องทำบน main thread ของโปรเซส Main (หน้าต่าง/tray/ออกจากโปรแกรม)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppCommand {
     /// เปิดหน้าต่าง หรือดึงหน้าต่างที่เปิดอยู่ขึ้นมาข้างหน้า
     ShowWindow,
@@ -30,6 +30,16 @@ pub enum AppCommand {
     RestartElevated,
     /// ออกจากโปรแกรม
     Quit,
+    /// เปิด/ปิด "เปิดพร้อม Windows" (อาจต้องถาม UAC)
+    SetAutostart(bool),
+    /// อ่านสถานะ "เปิดพร้อม Windows" จากระบบใหม่ (ตอนเปิดหน้าต่าง)
+    RefreshAutostart,
+    /// ตรวจหาอัปเดตเดี๋ยวนี้
+    CheckUpdate,
+    /// ติดตั้งอัปเดตที่พบ (ผู้ใช้กดเองเท่านั้น)
+    InstallUpdate,
+    /// เปิดหน้า release บน GitHub (รุ่น portable)
+    OpenReleasePage,
 }
 
 /// สถานะของ server (GUI แสดงเป็นจุดสี + ข้อความ)
@@ -44,6 +54,8 @@ pub enum ServerStatus {
 /// ข้อความแจ้งเตือนที่ GUI ต้องแสดง
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Notice {
+    /// ตั้งค่าเปิดพร้อม Windows ไม่สำเร็จ
+    AutostartFailed(String),
     /// ไฟล์ข้อมูลเสีย ถูกย้ายไปไว้ที่ path นี้
     StoreReset(PathBuf),
     /// บันทึกไฟล์ไม่ได้
@@ -63,6 +75,41 @@ pub struct IpView {
     pub is_vpn: bool,
     /// ตัวที่ใช้ทำ QR / URL อยู่ตอนนี้ (มีได้ตัวเดียว)
     pub preferred: bool,
+    /// adapter ได้ IP จาก DHCP (IP อาจเปลี่ยน → bookmark เสีย)
+    #[serde(default)]
+    pub dhcp: bool,
+    /// Windows ตั้งเครือข่ายนี้เป็น "สาธารณะ"
+    #[serde(default)]
+    pub public_network: bool,
+}
+
+/// สถานะ "เปิดพร้อม Windows" (อ่านจากระบบจริงเมื่อเปิดเมนู/หน้าต่าง)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartView {
+    /// ติดตั้งผ่านตัวติดตั้ง (portable → ใช้ไม่ได้)
+    pub installed: bool,
+    pub enabled: bool,
+    /// ถูกปิดไว้ใน Settings ของ Windows
+    pub disabled_by_windows: bool,
+    /// กำลังเปลี่ยน (รอ UAC)
+    pub busy: bool,
+}
+
+/// สถานะการอัปเดต
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateView {
+    pub checking: bool,
+    /// กำลังดาวน์โหลด/ตรวจลายเซ็น/ติดตั้ง
+    pub working: bool,
+    /// ตรวจแล้วอย่างน้อยหนึ่งครั้งในรอบนี้
+    pub checked: bool,
+    /// เวอร์ชันใหม่กว่าที่พบ (ไม่รวมเวอร์ชันที่ผู้ใช้กดข้าม)
+    pub available: Option<String>,
+    /// หน้า release ของเวอร์ชันนั้น
+    pub release_url: Option<String>,
+    pub error: Option<String>,
+    /// รุ่น portable — อัปเดตเองไม่ได้ เปิดหน้า release แทน
+    pub portable: bool,
 }
 
 /// ข้อมูลอุปกรณ์สำหรับแสดงผล (ไม่มี token)
@@ -89,6 +136,12 @@ pub struct Snapshot {
     pub server_status: ServerStatus,
     pub port: u16,
     pub pin: String,
+    /// pairing secret ของ QR (base64url) — ใส่ใน URL `#p=` ของ QR เท่านั้น ไม่แสดงเป็นข้อความ
+    pub qr_secret: String,
+    /// รับการจับคู่อยู่ (หน้าต่างเปิด หรือ headless)
+    pub pairing_open: bool,
+    /// หยุดรับคำสั่งชั่วคราว
+    pub paused: bool,
     pub locked: bool,
     pub attempts_left: u32,
     pub preferred_ip: Option<String>,
@@ -97,6 +150,13 @@ pub struct Snapshot {
     pub devices: Vec<DeviceView>,
     pub settings: Settings,
     pub notice: Option<Notice>,
+    #[serde(default)]
+    pub autostart: AutostartView,
+    #[serde(default)]
+    pub update: UpdateView,
+    /// `<COMPUTERNAME>.local` ตอบ mDNS ได้ (ทดสอบทุกครั้งที่เปิดหน้าต่าง)
+    #[serde(default)]
+    pub mdns_ok: bool,
 }
 
 impl Snapshot {
@@ -126,13 +186,28 @@ pub struct PreferredIp {
     pub ip: String,
 }
 
+/// body ของ `POST /local/action` — การกระทำจากหน้าต่างที่ไม่ใช่การแก้ settings
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalAction {
+    /// หยุด/เลิกหยุดรับคำสั่งชั่วคราว
+    SetPaused(bool),
+    /// ข้ามเวอร์ชันที่พบ (ไม่เตือนอีกจนกว่าจะมีเวอร์ชันที่ใหม่กว่า)
+    SkipUpdate,
+    /// คำสั่งที่ต้องทำบน main thread (เปิดพร้อม Windows / อัปเดต — ไม่รวม Quit/RestartElevated ที่มี endpoint ของตัวเอง)
+    Command(AppCommand),
+}
+
 /// body ของ `POST /local/settings` — field ที่ไม่ส่งมา = ไม่เปลี่ยน
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_audio: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_keyboard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as_admin: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_check: Option<bool>,
 }
 
 impl SettingsPatch {
@@ -140,8 +215,14 @@ impl SettingsPatch {
         if let Some(v) = self.allow_audio {
             s.allow_audio = v;
         }
+        if let Some(v) = self.allow_keyboard {
+            s.allow_keyboard = v;
+        }
         if let Some(v) = self.run_as_admin {
             s.run_as_admin = v;
+        }
+        if let Some(v) = self.auto_update_check {
+            s.auto_update_check = v;
         }
     }
 }
@@ -155,7 +236,7 @@ mod tests {
         let mut s = Settings::default();
         let p: SettingsPatch = serde_json::from_str(r#"{"run_as_admin":true}"#).unwrap();
         p.apply(&mut s);
-        assert!(s.run_as_admin && s.allow_audio && !s.tray_hint_shown);
+        assert!(s.run_as_admin && s.allow_audio && s.allow_keyboard);
         let p: SettingsPatch = serde_json::from_str(r#"{"allow_audio":false}"#).unwrap();
         p.apply(&mut s);
         assert!(s.run_as_admin && !s.allow_audio);

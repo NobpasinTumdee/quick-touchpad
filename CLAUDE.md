@@ -4,7 +4,8 @@
 โปรแกรม Windows (Rust, exe ไฟล์เดียว) ที่ทำให้มือถือเป็น touchpad + คีย์บอร์ด (+ ลำโพงของเสียง PC) ผ่านหน้าเว็บ
 มือถือไม่ต้องลงแอป แค่อยู่ network เดียวกัน (LAN / Tailscale / ZeroTier / WireGuard)
 
-ลำดับความสำคัญเวลาตัดสินใจ: **เสถียร > เบา > ใช้ง่าย > พัฒนาต่อง่าย**
+ลำดับความสำคัญเวลาตัดสินใจ: **ปลอดภัย > เสถียร > เบา > ใช้ง่าย > พัฒนาต่อง่าย**
+แก้อะไรที่เกี่ยวกับเครือข่าย / การจับคู่ / การอัปเดต / สิทธิ์ admin → อัปเดต `docs/SECURITY.md` ด้วยเสมอ
 spec ไม่ครบ/ขัดกัน → เลือกทางที่เรียบง่ายและเสถียรกว่า แล้วจดไว้ในหัวข้อ "Decisions"
 
 ## สถาปัตยกรรม
@@ -21,7 +22,14 @@ spec ไม่ครบ/ขัดกัน → เลือกทางที่
                คุยกับ Main ผ่าน HTTP loopback /local/* (secret ทาง env QT_CONTROL_SECRET/QT_CONTROL_PORT)
                ย่อ/ปิดหน้าต่าง = จบโปรเซส (คืนแรม) — Main อยู่ใน tray ต่อ
 
- quick-touchpad.exe --headless  server + audio อย่างเดียว (ไม่มี tray / หน้าต่าง)
+ quick-touchpad.exe --headless  server + audio อย่างเดียว (ไม่มี tray / หน้าต่าง) — จับคู่ได้ตลอด (ไม่มีหน้าต่าง)
+
+ โหมดตัวช่วย (ไม่แตะ data.json, ไม่เปิด server — `run_helper_mode` ใน main.rs):
+   --quit-running                     set event `Local\QuickTouchpad.Quit` แล้วรอ mutex ของโปรเซสหลักว่าง (ตัวติดตั้งใช้)
+   --uninstall-cleanup                ลบ Run key + task ของเรา (ตัวถอนการติดตั้งใช้, elevated)
+   --configure-autostart <task|off> --sid <SID>   สร้าง/ลบ task แบบ Highest (elevated ผ่าน runas)
+   --apply-update <dir> <ver> <normal|admin>      ตัวอัปเดตขั้นที่ 1 (elevated) — ดู `update.rs`
+   --run-update <ver> <normal|admin>              ขั้นที่ 2 รันจาก {app}\update\qt-update-helper.exe
 ```
 
 เหตุผลที่แยกโปรเซส: eframe/OpenGL กินแรม ~40–80 MB ตลอดเวลาแม้ซ่อนหน้าต่าง → ปิดโปรเซสทิ้งตอนไม่ใช้
@@ -93,26 +101,36 @@ server/ws.rs ── HeldInputs (จำปุ่มเมาส์/คีย์�
 | `state.rs` | `AppState` ที่ server/tray ใช้ร่วมกัน, RAII guard (`WsSlot`, `OnlineGuard`, `AudioSlot`, `ListeningGuard`) |
 | `control.rs` | ชนิดข้อมูลที่ข้ามโปรเซส: `Snapshot`, `SettingsPatch`, `AppCommand`, `Notice`, ชื่อ header/env |
 | `store.rs` | `data.json`: atomic write, สำรองไฟล์เสีย, `migrate()` ตาม `schema_version` (v2: `settings`) |
-| `pairing.rs` | PIN (ครั้งเดียว/ล็อก), token, constant-time compare, ชื่ออุปกรณ์จาก UA |
+| `pairing.rs` | PIN + QR secret (ครั้งเดียว/ล็อก/หมุนเมื่อจับคู่ค้าง), session `pair/start`→`finish`, constant-time compare, ชื่ออุปกรณ์จาก UA |
+| `crypto.rs` | Protocol v3 (pure): transcript, proof, K, auth MAC, Ks, `SessionCipher` (secretbox + counter) — ตรงกับ `web/qt-crypto.js` |
+| `dpapi.rs` | `CryptProtectData`/`Unprotect` (CurrentUser + entropy) สำหรับกุญแจใน `data.json` |
+| `autostart.rs` | เปิดพร้อม Windows: Run key / Task Scheduler (XML, `schtasks` path เต็ม), `StartupApproved`, ตรวจว่าติดตั้งแล้ว |
+| `reg.rs` | helper registry (อ่าน/เขียน/ลบค่าเดี่ยว) |
+| `instance.rs` | mutex + event ของโปรเซสหลัก → `--quit-running` |
+| `update.rs` | GitHub Releases (ureq + Schannel), minisign + SHA256SUMS, กัน downgrade, helper 2 ขั้นแบบ elevated |
 | `protocol.rs` | binary protocol (pure, มี unit test) |
 | `keys.rs` | รายการปุ่ม USB HID ที่รองรับ + bit ของ modifier (ไม่ผูก OS) |
-| `netinfo.rs` | รายการ IPv4 + เรียงลำดับ + ตัวกรอง IP ต้นทาง |
+| `netinfo.rs` | รายการ IPv4 + เรียงลำดับ + ตัวกรอง IP ต้นทาง (on-link / local / virtual), DHCP + ประเภทเครือข่าย (PowerShell), mDNS probe |
 | `elevation.rs` | ตรวจ Admin (`TokenElevation`), เปิดใหม่ด้วย `runas`, `--wait-pid` |
-| `winproc.rs` | spawn/kill โปรเซสหน้าต่าง + Job Object + นำหน้าต่างขึ้นหน้า |
+| `winproc.rs` | spawn/kill โปรเซสหน้าต่าง + Job Object + นำหน้าต่างขึ้นหน้า, เจ้าของพอร์ต (S24), ล็อก exe ตัวเอง (S25) |
 | `tray.rs` | ไอคอน tray (Win32 ล้วน): เมนู, tooltip, balloon, `TaskbarCreated`, เลือกไอคอนตาม DPI |
 | `win.rs` | helper Win32 เล็กๆ (`wide()`, `OwnedHandle`) |
 | `client.rs` | HTTP client (ureq) ของโปรเซสหน้าต่าง → `/local/*` |
 | `audio/` | `AudioSource` trait, `AudioHub`, `convert.rs`, `frame.rs`, `wasapi_source.rs` |
-| `server/mod.rs` | router, middleware กรอง IP, bind (+ retry หลัง `--wait-pid`), `serve()` |
+| `server/mod.rs` | router, accept loop เอง (hyper: cap 64, header timeout), `SO_EXCLUSIVEADDRUSE`, bind (+ retry หลัง `--wait-pid`), `serve()` |
+| `server/guard.rs` | middleware: IP ต้นทาง → Host allowlist → Origin → ปฏิเสธ local source → security headers (CSP) |
+| `server/secure.rs` | handshake (challenge/auth) + `SecureSocket` (เข้ารหัส/ถอด, 4001/4002), งบ connection ที่ยังไม่ยืนยันตัวตน |
 | `server/http.rs` | static files (ฝังใน exe), `/api/info`, `/api/pair` |
 | `server/ws.rs` | session เมาส์: auth, hello, idle timeout, dispatch, ปล่อยปุ่มเมื่อปิด, close 1001 ตอน shutdown |
 | `server/audio.rs` | session เสียง `/audio`: 4001/4003/1001, Lagged → ข้าม, send timeout |
 | `server/local.rs` | `/local/*` + guard (loopback/Origin/secret) |
 | `input/` | `InputBackend` trait + `WindowsBackend` + `LogBackend`, `plan.rs` (ข้อความ/ปุ่ม → KeyEvent, pure), `worker.rs` (คิว + thread เดียว) |
 | `gui/` | eframe App (โปรเซส `--window`), `controller.rs` (trait `Controller` + HTTP), `fonts.rs`, `qr.rs` |
-| `web/` | หน้าเว็บมือถือ (vanilla JS) — `app.js`, `kbd-core.js`, `audio.js` — ฝังเข้า exe ด้วย `include_str!` |
+| `web/` | หน้าเว็บมือถือ (vanilla JS) — `app.js`, `kbd-core.js`, `audio.js`, `qt-crypto.js`, `vendor/nacl-fast.js` — ฝังเข้า exe ด้วย `include_str!` |
+| `installer/` | สคริปต์ Inno Setup (`quick-touchpad.iss`) — ภาษาไทยถ้ามี `installer/Languages/Thai.isl` |
+| `tools/sign/` | เครื่องมือผู้ดูแล (crate แยก ไม่เข้า exe): สร้างคีย์ / เซ็นไฟล์ด้วย minisign |
 | `build.rs` | ฝัง `assets/icon.ico` เป็น resource ของ exe (สร้าง `.res` เอง ไม่ต้องใช้ rc/windres) |
-| `tests/` | `server.rs` (เมาส์+คีย์บอร์ด, ลำดับ, latency), `local.rs` (local API), `audio.rs` (เสียง ด้วย sine source ปลอม), `js/` (node --test ของ `kbd-core.js`) |
+| `tests/` | `server.rs` (guard, จับคู่, เข้ารหัส, เมาส์+คีย์บอร์ด, ลำดับ, latency), `local.rs` (local API), `audio.rs` (เสียง ด้วย sine source ปลอม), `crypto_vectors.rs` + `vectors/crypto-v3.json` (test vector ร่วมกับ JS), `vendor.rs` (SHA-256 ของไฟล์ vendor), `vectors/update/` (ลายเซ็นทดสอบ), `js/` (node --test) |
 
 **ขอบเขต:** `gui` ห้าม import axum/tokio/`state` — คุยกับ Main ผ่าน `Controller` (HTTP) เท่านั้น;
 `server` ห้าม import egui; `tray`/`main` คุยกับ server ผ่าน `AppState`
@@ -131,7 +149,13 @@ cargo test -- --ignored sendinput   # เทสต์ SendInput จริง (�
 cargo test -- --ignored wasapi      # เปิด WASAPI loopback ของอุปกรณ์จริง 1 วินาที
 powershell -File scripts/make-icon.ps1  # สร้าง assets/icon.ico ใหม่ (หลายขนาด) จาก assets/icon.png
 cargo build --release               # target/release/quick-touchpad.exe
+cargo run -- --headless --dry-run   # (+ จับคู่จากเบราว์เซอร์บน PC เครื่องเดียวกันได้ เพราะ --dry-run เปิด --allow-local)
+powershell -ExecutionPolicy Bypass -File scripts/release.ps1   # ทดสอบ + build + ตัวติดตั้ง + SHA256SUMS + เซ็น + draft release
+cargo run --release --manifest-path tools/sign/Cargo.toml -- sign <key> <file>   # เซ็นไฟล์ (minisign)
 ```
+
+ทดสอบการอัปเดตกับ server ปลอม: debug build เท่านั้นที่อ่าน `QT_UPDATE_API=<url ของ JSON แบบ releases/latest>`
+(release build ไม่มีโค้ดนี้เลย — `cfg(debug_assertions)`)
 
 ทดสอบโดยไม่แตะข้อมูลจริง: ตั้ง `APPDATA` เป็นโฟลเดอร์ชั่วคราวก่อนรัน
 (`data.json` อยู่ที่ `%APPDATA%\QuickTouchpad\`)
@@ -162,6 +186,11 @@ toolchain MSVC ไม่ได้รับผลกระทบ
 - thread ที่ทำงานยาว (audio capture) ต้องมี supervisor: `catch_unwind` + backoff — ห้าม panic แล้วเงียบหาย
 - ข้อมูลที่ไหลต่อเนื่อง (เสียง) ใช้ `broadcast` ความจุคงที่ — ผู้รับช้าต้อง "ข้าม" ไม่ใช่ "สะสม"
 - ไม่ส่งข้อมูลเมื่อไม่มีผู้ฟัง / ไม่มีเสียง — CPU ตอน idle ต้องใกล้ 0
+- **ห้ามคิด primitive เข้ารหัสเอง** — ใช้ X25519, HMAC-SHA512, XSalsa20-Poly1305 (+ Ed25519 ของ minisign) เท่านั้น;
+  แก้ `crypto.rs` ต้องแก้ `web/qt-crypto.js` คู่กันและสร้าง `tests/vectors/crypto-v3.json` ใหม่
+- ห้าม log กุญแจ / proof / PIN (ยกเว้น headless ที่ตั้งใจพิมพ์ PIN) — `DeviceKey` Debug ไม่แสดงค่า
+- โปรเซส elevated เรียกโปรแกรมระบบด้วย path เต็มจาก `GetSystemDirectoryW`/`GetWindowsDirectoryW` เท่านั้น (ไม่พึ่ง `PATH`)
+- private key ของการเซ็นอัปเดตอยู่นอก repo เสมอ (`%USERPROFILE%\.quick-touchpad-signing\`), `*.key` อยู่ใน `.gitignore`
 
 ## ขั้นตอน: เพิ่มข้อความ protocol ใหม่
 1. เลือก type จากช่วงที่จองไว้ (`0x13–0x1F` คีย์บอร์ด, `0x20–0x2F` media/ระบบ, `0x30+` อื่นๆ)
@@ -193,16 +222,22 @@ toolchain MSVC ไม่ได้รับผลกระทบ
 - UIPI: ไม่ได้รันแบบ admin → คุมหน้าต่าง admin ไม่ได้ (มีปุ่มเปิดใหม่แบบ Admin); หน้าจอ UAC (secure desktop) คุมไม่ได้เลยไม่ว่าโหมดไหน
 - localStorage ผูกกับ `host:port` → IP ของ PC เปลี่ยน = ต้องจับคู่ใหม่
 - iOS: ไอคอนบนหน้าจอหลักมี storage แยกจาก Safari → ต้องจับคู่ซ้ำจากไอคอน
-- http ธรรมดา (ไม่เข้ารหัส) — PWA เต็มรูปแบบ / Wake Lock / Clipboard API ใช้ไม่ได้บน http
+- หน้าเว็บส่งผ่าน http (ข้อความหลังจับคู่เข้ารหัสแล้ว แต่ active MITM แก้ `app.js` ได้ — ดู SECURITY.md) —
+  PWA เต็มรูปแบบ / Wake Lock / Clipboard API ใช้ไม่ได้บน http
 - GUI ต้องการ OpenGL 2+ (glow) — เครื่องที่ไม่มีจะได้ message box แนะนำ `--headless`
-- เปิดหลาย instance ไม่ได้ (พอร์ตชน) — instance ที่สองเรียก `/local/show` (ถ้าเป็นเราเอง → เปิดหน้าต่างเดิมแล้วออก)
-  ถ้าไม่ใช่ Quick Touchpad → แสดงข้อความ "พอร์ตถูกใช้อยู่"
+- เปิดหลาย instance ไม่ได้ (พอร์ตชน) — instance ที่สองตรวจว่าเจ้าของพอร์ตเป็น exe เดียวกัน แล้วเรียก `/local/show`
+  (เปิดหน้าต่างเดิมแล้วออก) ถ้าไม่ใช่ → แสดงข้อความ "พอร์ตถูกใช้อยู่"
+- `--quit-running` ใช้ชื่อใน `Local\` = เฉพาะ session ปัจจุบัน — ผู้ใช้อื่นที่เปิดโปรแกรมค้างไว้ (Fast User Switching) ตัวติดตั้งปิดให้ไม่ได้
+- ถอนการติดตั้งด้วยบัญชี admin อื่น (over-the-shoulder UAC) → Run key ของผู้ใช้เดิมไม่ถูกลบ (task ถูกลบครบ)
+- หลังอัปเดตแบบโหมดปกติ เปิดโปรแกรมกลับผ่าน `explorer.exe` — ถ้า shell ไม่ใช่ explorer จะไม่เปิดกลับเอง
+- ตัวติดตั้งภาษาไทยต้องมี `installer/Languages/Thai.isl` (ไม่มี = หน้าตัวติดตั้งภาษาอังกฤษ ข้อความของเราเองยังมีทั้งสองภาษา)
 - เสียง: PCM ไม่บีบอัด ~1.5 Mbps/เครื่อง, หน่วง 100–250 ms, ล็อกจอมือถือ = หยุด, iPhone เงียบตามสวิตช์ silent (iOS < 16.4),
   เนื้อหา DRM อาจเงียบ; เปิดหน้าเว็บบน PC เครื่องเดียวกันแล้วเปิดเสียง = เสียงวนกลับ
 - tray menu/ข้อความเป็นภาษาไทยตาม `i18n::TH` (ยังไม่มีตัวเลือกภาษา)
 - คีย์บอร์ด: Ctrl+Alt+Del ส่งไม่ได้ (SAS), เกมบางเกมไม่รับ `KEYEVENTF_UNICODE`, emoji แบบ ZWJ/สีผิว/ธง ลบไม่พอดีในโหมดพิมพ์สด
   (นับเป็น code point แต่ PC ลบตาม grapheme/unit ต่างกันแต่ละโปรแกรม), พิมพ์ลงหน้าต่าง admin ต้องโหมด Admin
 - ไม่มี UI เปลี่ยนพอร์ต / allow_public_ips (แก้ใน `data.json` ตอนโปรแกรมปิด)
+- ไม่มี forward secrecy ของ session และขนาด/จังหวะของข้อความยังรั่ว (ดู SECURITY.md ข้อ 11–12)
 
 ## Decisions
 - **โครงโปรเจกต์อยู่ที่รากของโฟลเดอร์นี้** (ไม่สร้างโฟลเดอร์ย่อย `quick-touchpad/`)
@@ -289,15 +324,74 @@ toolchain MSVC ไม่ได้รับผลกระทบ
 - **คีย์บอร์ด Bluetooth รับเฉพาะในโหมดพิมพ์สด** — ในโหมดพิมพ์แล้วส่ง ลูกศรควรเลื่อน cursor ในช่องของมือถือเอง
 - **หลุดการเชื่อมต่อ → modifier ที่ล็อกกลับเป็นปิด** (server ปล่อยให้เองแล้ว); หน้าไปเบื้องหลัง/ปิดคีย์บอร์ด → ส่งปล่อยก่อน
 
+### v0.4 (ความปลอดภัย, tray, เปิดพร้อม Windows, ตัวติดตั้ง, อัปเดต)
+**ความปลอดภัย / protocol**
+- **protocol v3 แยก challenge ออกจาก URL**: `?d=<device_id>` (ไม่ลับ) — device_id ที่ไม่รู้จัก / `?t=` แบบเก่า → 4001 ทันที
+- **auth ไม่ทันใน 5 s หรือข้อความแรกผิดรูปแบบ = ตัด connection เฉยๆ** (ไม่ส่ง 4001 — ไม่ให้มือถือคิดว่าถูกยกเลิกการจับคู่);
+  MAC ผิด = 4001
+- **plaintext ไบต์แรกเป็น tag**: `0x00` = ข้อความ binary เดิม, `0x01` = JSON — channel เดียวส่งได้ทั้งสองแบบ
+- **`/audio` ส่ง `{"type":"ready"}` เป็นข้อความแรกเสมอ** (ถ้ายังไม่มี format) — client รู้ว่า auth ผ่านแล้ว
+- **ping ไม่เข้าคิว และ pong ก็เข้ารหัส**; text frame หลัง auth = ข้อความเสีย (4002)
+- **`pair_id` ใช้ได้ครั้งเดียว** (ผิด/ถูกก็ทิ้ง), หมดอายุ 60 s → `410 expired` (ไม่นับเป็นครั้งที่ผิด), เก็บค้างได้ 8 รายการ
+- **ผิด 5 ครั้งนับรวมทั้ง QR และ PIN**; QR ที่ใช้แล้วตอบ 401 → มือถือแสดง "QR นี้ใช้แล้ว" แทน "PIN ผิด"
+- **หน้าต่างปิดระหว่างจับคู่ → หมุน PIN/QR** (`Pairing::discard`) — proof_c ที่ถูกดักไปเดา PIN offline ได้
+- **ยกเลิกการจับคู่ = ข้อความ `unpaired` แบบเข้ารหัสก่อน 4001**; 4001 เปล่าๆ มือถือไปหน้าจับคู่แต่ไม่ลบกุญแจ (close ปลอมได้)
+- **v2 → v3 ทิ้งรายการอุปกรณ์** (token เก่าไม่ใช่กุญแจ — ต้องจับคู่ใหม่; มือถือเห็นข้อความ "อัปเดตความปลอดภัย")
+- **กุญแจที่ DPAPI ถอดไม่ได้เก็บ blob เดิมไว้** (`DeviceKey::Sealed`) — ไม่แสดง ไม่เชื่อมต่อ แต่ไม่ถูกลบตอนบันทึก
+- **headless เปิดรับการจับคู่ตลอด** (ไม่มีหน้าต่างให้เปิด) และพิมพ์ URL แบบ QR (`#p=`) ออก console
+- **keep-alive ของ HTTP ปิด** — ทุก request ปิด connection (ง่าย, กัน connection ค้างถือช่องจาก 64)
+- **`SO_EXCLUSIVEADDRUSE` ทำให้ bind ล้มด้วย 10013** (ไม่ใช่ 10048) เมื่อพอร์ตถูกใช้ → ถือเป็น "พอร์ตถูกใช้อยู่" ทั้งคู่
+- **ไม่มี forward secrecy ใน v0.4** — spec กำหนดสูตร `Ks` ไว้; จดเป็นความเสี่ยงที่ยังเหลือ (แลก X25519 ต่อ session ได้ใน protocol ถัดไป)
+
+**tray / หน้าต่าง**
+- **เมนูสร้างใหม่ทุกครั้งที่เปิด** จาก snapshot + อ่านสถานะ autostart จากระบบ (schtasks ~50 ms) — ไม่มี state ค้าง
+- **ไอคอนเทาสร้างตอนรันจาก PNG** (CreateDIBSection + CreateIconIndirect) — ไม่ต้องมีไฟล์ไอคอนเพิ่ม
+- **ยกเลิกการจับคู่จาก tray ใช้ MessageBox Yes/No (ค่าเริ่มต้น No)**; ชื่ออุปกรณ์ในเมนู escape `&`
+- **Win32 menu ไม่มี tooltip** → เหตุผลที่ "เปิดพร้อม Windows" ใช้ไม่ได้ ต่อท้ายข้อความในเมนูแทน
+- **"อัปเดตเป็น vX" ในเมนู (รุ่นติดตั้ง) เปิดหน้าต่าง** ให้เห็นรายละเอียดก่อนกด "อัปเดตเลย" — ไม่มีทางติดตั้งด้วยคลิกเดียวจากเมนู
+- **balloon "กำลังฟังเสียง" ไม่เกินหนึ่งครั้งต่อนาทีต่อเครื่อง** (ล็อกจอ/เปิดจอทำให้ต่อใหม่บ่อย); แจ้งได้ทีละอันต่อ state change
+- **หยุดชั่วคราว = ทิ้ง input ทั้งหมดที่ server** (ไม่ใช่แค่บอกมือถือ) + ปล่อยปุ่มที่ค้าง; ไม่บันทึกลงไฟล์
+- **`/local/action` endpoint เดียว** สำหรับ pause/skip/คำสั่ง main thread ใหม่ (ไม่เพิ่ม endpoint ทีละตัว)
+- **DHCP / Public network อ่านด้วย PowerShell** (`Get-NetConnectionProfile`, `Get-NetIPInterface`, path เต็ม) เฉพาะตอนหน้าต่างเปิด
+  ทุก ~1 นาที — COM `INetworkListManager` ต้องเขียน vtable เองใน windows-sys (เสี่ยงกว่า) และไม่ต้องการ realtime;
+  จับคู่กับ adapter ด้วยชื่อ (`InterfaceAlias` = ชื่อที่ `if-addrs` ให้ — ตรวจแล้วบนเครื่องจริง)
+- **mDNS: แสดง `<ชื่อเครื่อง>.local` เฉพาะเมื่อ resolver ของ OS ตอบเป็น IP ของเราจริง** (Windows 10+ ตอบ mDNS เอง) — ป้าย "ทดลอง"
+
+**เปิดพร้อม Windows**
+- **ใช้ได้เฉพาะรุ่นติดตั้ง** (exe = `HKLM\Software\QuickTouchpad\InstallDir`) — task แบบ Highest ที่ชี้ exe ที่ user แก้ได้ = ได้ admin ฟรี
+- **ใช้ทีละกลไก**: ปกติ = Run key (HKCU), Admin = task ชื่อ `QuickTouchpad-<SID>` (InteractiveToken, HighestAvailable,
+  ไม่หยุดเมื่อใช้แบต, ไม่จำกัดเวลา, IgnoreNew); สลับ `run_as_admin` ขณะเปิดอยู่ → ย้ายกลไกให้เอง
+- **สร้าง/ลบ task ผ่าน `--configure-autostart` แบบ runas แล้วรอ exit code** (ถาม UAC ครั้งเดียวตอนตั้งค่า); helper ตรวจ elevated,
+  SID รูปแบบถูก, exe ที่ติดตั้ง; XML เขียนในโฟลเดอร์ติดตั้ง (admin เท่านั้น) แบบ UTF-16 + BOM แล้วลบทิ้ง
+- **อ่าน task ด้วย `schtasks /Query /TN`** — registry TaskCache อ่านไม่ได้ถ้าไม่ elevated
+- **`StartupApproved\Run` ไบต์แรกเป็นเลขคี่ = ผู้ใช้ปิดไว้**; ผู้ใช้กดเปิดในโปรแกรม = ลบค่านั้นแล้วเขียน Run ใหม่
+
+**ตัวติดตั้ง**
+- **AppId คงที่ `{871E124E-1AD0-411F-A9AD-D64BD3EDE265}`**, per-machine, `CloseApplications=no` (ใช้ `--quit-running` ใน `PrepareToInstall`)
+- **กฎ firewall ผูกกับ exe (ไม่ผูกพอร์ต)** เพราะพอร์ตแก้ได้ใน data.json; `profile=private`; ลบก่อนเพิ่ม (ติดตั้งซ้ำไม่ซ้อน)
+- **ภาษาไทยของ Inno เป็นไฟล์ unofficial** → ใช้ถ้ามี `installer/Languages/Thai.isl` (ไม่ vendor ไฟล์ที่ไม่ได้ตรวจ); ข้อความของเราเองมีทั้ง TH/EN
+- **ถอนการติดตั้ง: ถามก่อนลบ `%APPDATA%\QuickTouchpad` (ค่าเริ่มต้น "ไม่")**; แคชอัปเดตใน `%LOCALAPPDATA%` ลบเสมอ
+- **CI build ตัวติดตั้งแบบไม่เซ็นให้ตรวจ** — การเซ็นทำบนเครื่องผู้ดูแลเท่านั้น (private key ไม่ขึ้น CI)
+
+**อัปเดต**
+- **`ureq` + `native-tls` (Schannel) เฉพาะ Windows** — ไม่ต้องมี OpenSSL/ring; root ของ Windows (`RootCerts::PlatformVerifier`), `https_only`
+- **เซ็น `SHA256SUMS` (ไม่ใช่ทุกไฟล์)** ด้วย minisign; ตรวจลายเซ็นก่อนดาวน์โหลดไฟล์ใหญ่; ชื่อซ้ำใน SHA256SUMS = ไม่เชื่อ
+- **เครื่องมือเซ็นเป็น crate แยก `tools/sign` ที่ใช้ crate `minisign` ทางการ** (ไม่ต้องติดตั้ง minisign CLI, รูปแบบไฟล์เข้ากันได้);
+  คีย์สร้างแบบไม่มีรหัสผ่าน (สคริปต์ไม่ค้างรอพิมพ์) — ใส่รหัสผ่านทีหลังได้ด้วย `minisign -C` + `QT_SIGN_PASSWORD`
+- **helper 2 ขั้น**: ขั้น 1 (runas) ตรวจไฟล์จากโฟลเดอร์ผู้ใช้ในหน่วยความจำ → เขียน `{app}\update\` → copy ตัวเองเป็น
+  `qt-update-helper.exe` แล้วจบ (exe ที่ติดตั้งจะไม่ถูกล็อกตอนตัวติดตั้งเขียนทับ); ขั้น 2 ตรวจซ้ำแล้วรัน `/VERYSILENT`
+- **เปิดกลับด้วยสิทธิ์เดิม**: Admin → รันตรงจากขั้น 2; ปกติ → `explorer.exe <exe>` (de-elevate โดยไม่ต้องมี token ของผู้ใช้)
+- **ตรวจเองครั้งแรก 1 นาทีหลังเปิด แล้วทุก 24 ชม.** (ไม่ตรวจตอนเปิดทันที — ไม่ถ่วงการเริ่มโปรแกรม); กดตรวจเองแสดงแม้เป็นเวอร์ชันที่เคยข้าม
+- **public key ฝังจาก `assets/update-signing.pub`**; ถ้ายังเป็น placeholder → ปุ่มอัปเดตแจ้งว่า build นี้ไม่มีคีย์ (ไม่ติดตั้ง)
+
 ## Roadmap (ออกแบบไว้ไม่ปิดทาง)
 - โหมดเกม: ส่ง scan code (`KEYEVENTF_SCANCODE`) แทน Unicode สำหรับเกมที่ไม่รับ Unicode
 - ปรับแต่ง toolbar เอง (เลือก/เรียงปุ่ม, ปุ่มลัดของผู้ใช้)
 - ปุ่ม media/เสียง (`0x20–0x2F`: play/pause, next, volume)
-- เปิดพร้อม Windows ผ่าน Task Scheduler (รองรับโหมด Admin โดยไม่ถาม UAC ทุกครั้ง) + `--minimized`
+- protocol v4: forward secrecy (X25519 ชั่วคราวต่อ session), ใส่ `mode`/`device_id` ใน transcript, padding ข้อความคีย์บอร์ด
 - ปิดเสียงลำโพง PC ระหว่างส่งไปมือถือ (mute endpoint ระหว่างมีผู้ฟัง แล้วคืนค่าเดิม)
 - codec บีบอัด (Opus) เพื่อลด bandwidth จาก ~1.5 Mbps — ต้องการ WebCodecs (secure context) หรือ decoder ใน JS/wasm
 - slider ระดับเสียงบนมือถือ (GainNode)
-- ตัวเลือกใช้ชื่อเครื่อง `.local` แทน IP (แก้ปัญหา IP เปลี่ยน)
 - HTTPS (self-signed) เพื่อเปิดฟีเจอร์ PWA
 - backend macOS (CGEvent) / Linux (uinput) — เพิ่มไฟล์ใน `input/` แล้วเลือกใน `default_backend()`
 - ปรับแต่งท่าทางเอง

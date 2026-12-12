@@ -1,6 +1,6 @@
 [package]
 name = "quick-touchpad"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "ใช้มือถือเป็น touchpad ของ PC ผ่านหน้าเว็บ (ไม่ต้องลงแอป)"
 license = "MIT"
@@ -27,22 +27,41 @@ serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync", "macros"] }
 # HTTP client ของโปรเซสหน้าต่าง (--window) คุยกับ local API — ไม่มี TLS/gzip (ดู CLAUDE.md → Decisions)
 ureq = { version = "3.6.0", default-features = false, features = ["json"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+hmac = "0.13.0"
+sha2 = "0.11.3"
+crypto_secretbox = { version = "0.1.1", default-features = false, features = ["alloc", "salsa20"] }
+base64 = "0.23.1"
+hyper = { version = "1.13.1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "server"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# อัปเดตจาก GitHub: TLS ของ Windows (Schannel) — ไม่ต้องมี OpenSSL/ring (ดู CLAUDE.md → Decisions)
+ureq = { version = "3.6.0", default-features = false, features = ["json", "native-tls"] }
+# ตรวจลายเซ็น minisign ของไฟล์อัปเดต (verify อย่างเดียว ไม่มี dependency เพิ่ม)
+minisign-verify = "0.2"
 # WASAPI loopback (จับเสียงที่ PC กำลังเล่น) — ดู CLAUDE.md → Decisions
 wasapi = "0.28.0"
 

@@ -1,8 +1,10 @@
-//! HTTP handlers: ไฟล์เว็บที่ฝังใน exe, `/api/info`, `/api/pair`
+//! HTTP handlers: ไฟล์เว็บที่ฝังใน exe, `/api/info`, `/api/pair/start`, `/api/pair/finish`
 
 use super::ServerCtx;
 use crate::config::{APP_VERSION, PIN_WRONG_DELAY, PROTOCOL_VERSION};
-use crate::state::PairOutcome;
+use crate::crypto;
+use crate::pairing::PairMode;
+use crate::state::{PairFinishOutcome, PairStartOutcome};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -15,6 +17,9 @@ const INDEX_HTML: &str = include_str!("../../web/index.html");
 const APP_JS: &str = include_str!("../../web/app.js");
 const AUDIO_JS: &str = include_str!("../../web/audio.js");
 const KBD_CORE_JS: &str = include_str!("../../web/kbd-core.js");
+const QT_CRYPTO_JS: &str = include_str!("../../web/qt-crypto.js");
+/// tweetnacl-js 1.0.3 (vendored — SHA-256 ใน docs/SECURITY.md, ตรวจด้วย tests/vendor.rs)
+pub const NACL_JS: &str = include_str!("../../web/vendor/nacl-fast.js");
 const STYLE_CSS: &str = include_str!("../../web/style.css");
 const MANIFEST: &str = include_str!("../../web/manifest.webmanifest");
 
@@ -45,6 +50,14 @@ pub async fn kbd_core_js() -> Response {
     asset(KBD_CORE_JS, "text/javascript; charset=utf-8", "no-cache")
 }
 
+pub async fn qt_crypto_js() -> Response {
+    asset(QT_CRYPTO_JS, "text/javascript; charset=utf-8", "no-cache")
+}
+
+pub async fn nacl_js() -> Response {
+    asset(NACL_JS, "text/javascript; charset=utf-8", "no-cache")
+}
+
 pub async fn style_css() -> Response {
     asset(STYLE_CSS, "text/css; charset=utf-8", "no-cache")
 }
@@ -67,48 +80,96 @@ pub async fn info(State(ctx): State<ServerCtx>) -> Response {
     .into_response()
 }
 
+fn error(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({ "error": code }))).into_response()
+}
+
+fn bad_request() -> Response {
+    error(StatusCode::BAD_REQUEST, "bad_request")
+}
+
 #[derive(Deserialize)]
-struct PairRequest {
-    pin: String,
+struct StartRequest {
+    cpk: String,
 }
 
-fn error(status: StatusCode, body: serde_json::Value) -> Response {
-    (status, Json(body)).into_response()
-}
-
-/// `POST /api/pair` body `{ "pin": "1234" }` (จำกัดขนาดด้วย `DefaultBodyLimit` ใน router)
-pub async fn pair(State(ctx): State<ServerCtx>, headers: HeaderMap, body: Bytes) -> Response {
-    let Ok(req) = serde_json::from_slice::<PairRequest>(&body) else {
-        return error(StatusCode::BAD_REQUEST, json!({ "error": "bad_request" }));
+/// `POST /api/pair/start` body `{ "cpk": <X25519 public key ของมือถือ, base64url> }`
+pub async fn pair_start(State(ctx): State<ServerCtx>, body: Bytes) -> Response {
+    let Some(cpk) = serde_json::from_slice::<StartRequest>(&body)
+        .ok()
+        .and_then(|r| crypto::b64_fixed::<32>(&r.cpk))
+    else {
+        return bad_request();
     };
+    match ctx.state.pair_start(&cpk) {
+        PairStartOutcome::Started(st) => Json(json!({
+            "pair_id": st.pair_id,
+            "spk": crypto::b64(&st.spk),
+            "sn": crypto::b64(&st.sn),
+        }))
+        .into_response(),
+        PairStartOutcome::Closed => error(StatusCode::LOCKED, "pairing_closed"),
+        PairStartOutcome::Locked => error(StatusCode::LOCKED, "locked"),
+        PairStartOutcome::BadRequest => bad_request(),
+        PairStartOutcome::Internal => error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
+}
+
+#[derive(Deserialize)]
+struct FinishRequest {
+    pair_id: String,
+    mode: String,
+    proof_c: String,
+}
+
+/// `POST /api/pair/finish` body `{ "pair_id", "mode": "qr"|"pin", "proof_c": <64 ไบต์ base64url> }`
+pub async fn pair_finish(
+    State(ctx): State<ServerCtx>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(req) = serde_json::from_slice::<FinishRequest>(&body) else {
+        return bad_request();
+    };
+    let mode = match req.mode.as_str() {
+        "qr" => PairMode::Qr,
+        "pin" => PairMode::Pin,
+        _ => return bad_request(),
+    };
+    let Some(proof_c) = crypto::b64_fixed::<64>(&req.proof_c) else {
+        return bad_request();
+    };
+    if req.pair_id.len() > 64 {
+        return bad_request();
+    }
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    match ctx.state.try_pair(req.pin.trim(), user_agent) {
-        PairOutcome::Paired { token, device_id } => Json(json!({
-            "token": token,
+    match ctx
+        .state
+        .pair_finish(&req.pair_id, mode, &proof_c, user_agent)
+    {
+        PairFinishOutcome::Paired { device_id, proof_s } => Json(json!({
             "device_id": device_id,
+            "proof_s": crypto::b64(&proof_s),
             "pc_name": ctx.state.pc_name(),
         }))
         .into_response(),
-        PairOutcome::WrongPin { attempts_left } => {
+        PairFinishOutcome::Wrong { attempts_left } => {
             tokio::time::sleep(PIN_WRONG_DELAY).await;
-            error(
+            (
                 StatusCode::UNAUTHORIZED,
-                json!({ "error": "wrong_pin", "attempts_left": attempts_left }),
+                Json(json!({ "error": "wrong_secret", "attempts_left": attempts_left })),
             )
+                .into_response()
         }
-        PairOutcome::Locked => {
+        PairFinishOutcome::Locked => {
             tokio::time::sleep(PIN_WRONG_DELAY).await;
-            error(StatusCode::LOCKED, json!({ "error": "locked" }))
+            error(StatusCode::LOCKED, "locked")
         }
-        PairOutcome::BadRequest => {
-            error(StatusCode::BAD_REQUEST, json!({ "error": "bad_request" }))
-        }
-        PairOutcome::Internal => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "error": "internal" }),
-        ),
+        PairFinishOutcome::Closed => error(StatusCode::LOCKED, "pairing_closed"),
+        PairFinishOutcome::Expired => error(StatusCode::GONE, "expired"),
+        PairFinishOutcome::Internal => error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }
 }

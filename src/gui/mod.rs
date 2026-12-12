@@ -11,9 +11,12 @@ mod qr;
 
 use crate::client::LocalClient;
 use crate::config::{
-    APP_NAME, ICON_PNG, NET_REFRESH_INTERVAL, PIN_FONT_SIZE, QR_SIZE, WINDOW_MIN_SIZE, WINDOW_SIZE,
+    APP_NAME, DHCP_HELP_URL, GITHUB_URL, ICON_PNG, NET_REFRESH_INTERVAL, PIN_FONT_SIZE, QR_SIZE,
+    WINDOW_MIN_SIZE, WINDOW_SIZE,
 };
-use crate::control::{DeviceView, IpView, Notice, ServerStatus, SettingsPatch, Snapshot};
+use crate::control::{
+    AppCommand, DeviceView, IpView, LocalAction, Notice, ServerStatus, SettingsPatch, Snapshot,
+};
 use crate::i18n::{self, fill};
 use controller::{Controller, HttpController};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
@@ -174,6 +177,8 @@ fn net_label(a: &IpView) -> String {
 
 impl QtApp {
     fn new(ctl: Box<dyn Controller>) -> Self {
+        // สถานะ "เปิดพร้อม Windows" อ่านจากระบบใหม่ทุกครั้งที่เปิดหน้าต่าง
+        ctl.action(LocalAction::Command(AppCommand::RefreshAutostart));
         Self {
             ctl,
             qr: None,
@@ -243,6 +248,7 @@ impl QtApp {
             Notice::SaveFailed(e) => fill(s.store_save_failed, e),
             Notice::ElevationCancelled => s.elevation_cancelled.to_string(),
             Notice::ElevationFailed(e) => fill(s.elevation_failed, e),
+            Notice::AutostartFailed(e) => fill(s.autostart_failed, e),
         };
         egui::Frame::new()
             .stroke(Stroke::new(1.0, YELLOW))
@@ -258,6 +264,42 @@ impl QtApp {
             });
     }
 
+    /// แถบ "หยุดรับคำสั่งชั่วคราว" + ปุ่มเลิกหยุด
+    fn paused_banner(&self, ui: &mut egui::Ui, snap: &Snapshot) {
+        if !snap.paused {
+            return;
+        }
+        let s = i18n::t();
+        egui::Frame::new()
+            .stroke(Stroke::new(1.0, YELLOW))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(s.paused_banner).color(YELLOW));
+                    if ui.button(RichText::new(s.resume).strong()).clicked() {
+                        self.ctl.action(LocalAction::SetPaused(false));
+                    }
+                });
+            });
+    }
+
+    /// คำเตือนของเครือข่ายที่เลือก: สาธารณะ / DHCP
+    fn network_warnings(&self, ui: &mut egui::Ui, selected: &IpView) {
+        let s = i18n::t();
+        if selected.public_network {
+            ui.label(
+                RichText::new(s.public_network_warning)
+                    .color(YELLOW)
+                    .size(13.0),
+            );
+        }
+        if selected.dhcp {
+            ui.label(RichText::new(s.dhcp_warning).color(GRAY).size(13.0));
+            ui.hyperlink_to(RichText::new(s.dhcp_help).size(13.0), DHCP_HELP_URL);
+        }
+    }
+
     fn connect_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let s = i18n::t();
         card(ui, |ui| {
@@ -270,7 +312,8 @@ impl QtApp {
                 return;
             };
             let base_url = format!("http://{}:{}", selected.ip, snap.port);
-            let qr_text = format!("{base_url}/#pin={}", snap.pin);
+            // QR ใช้ pairing secret 16 ไบต์ (ไม่ใช่ PIN) — เดาไม่ได้ ไม่เปิดช่องเดาแบบ offline
+            let qr_text = format!("{base_url}/#p={}", snap.qr_secret);
 
             if self.qr.as_ref().map(QrImage::text) != Some(qr_text.as_str()) {
                 self.qr = QrImage::new(&qr_text);
@@ -315,8 +358,24 @@ impl QtApp {
                         }
                     });
             });
+            // ชื่อเครื่อง .local (ทดลอง) — แสดงเฉพาะเมื่อ resolve เป็น IP ของเราได้จริง
+            if snap.mdns_ok {
+                let local_url = format!("http://{}.local:{}", snap.pc_name, snap.port);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(fill(s.mdns_label, &local_url))
+                            .monospace()
+                            .color(GRAY),
+                    );
+                    if ui.small_button(s.copy).clicked() {
+                        ui.ctx().copy_text(local_url.clone());
+                    }
+                });
+            }
+            self.network_warnings(ui, &selected);
             ui.add_space(6.0);
             ui.label(RichText::new(s.instructions).color(GRAY).size(13.0));
+            ui.label(RichText::new(s.pairing_open_hint).color(GRAY).size(13.0));
         });
     }
 
@@ -391,22 +450,140 @@ impl QtApp {
 
     fn settings_card(&self, ui: &mut egui::Ui, snap: &Snapshot) {
         let s = i18n::t();
+        let patch = |p: SettingsPatch| self.ctl.set_settings(p);
         card(ui, |ui| {
             ui.label(RichText::new(s.settings_title).size(16.0).strong());
             ui.add_space(4.0);
-            let mut allow_audio = snap.settings.allow_audio;
-            if ui.checkbox(&mut allow_audio, s.allow_audio).changed() {
-                self.ctl.set_settings(SettingsPatch {
-                    allow_audio: Some(allow_audio),
+            let mut v = snap.settings.allow_audio;
+            if ui.checkbox(&mut v, s.allow_audio).changed() {
+                patch(SettingsPatch {
+                    allow_audio: Some(v),
                     ..Default::default()
                 });
             }
-            let mut run_as_admin = snap.settings.run_as_admin;
-            if ui.checkbox(&mut run_as_admin, s.run_as_admin).changed() {
-                self.ctl.set_settings(SettingsPatch {
-                    run_as_admin: Some(run_as_admin),
+            let mut v = snap.settings.allow_keyboard;
+            if ui.checkbox(&mut v, s.allow_keyboard).changed() {
+                patch(SettingsPatch {
+                    allow_keyboard: Some(v),
                     ..Default::default()
                 });
+            }
+            let mut v = snap.paused;
+            if ui.checkbox(&mut v, s.tray_pause).changed() {
+                self.ctl.action(LocalAction::SetPaused(v));
+            }
+
+            // เปิดพร้อม Windows — สถานะจริงจากระบบ; รุ่น portable ใช้ไม่ได้
+            let auto = snap.autostart;
+            let mut v = auto.enabled;
+            ui.horizontal(|ui| {
+                let r = ui.add_enabled(
+                    auto.installed && !auto.busy,
+                    egui::Checkbox::new(&mut v, s.autostart),
+                );
+                if r.changed() {
+                    self.ctl
+                        .action(LocalAction::Command(AppCommand::SetAutostart(v)));
+                }
+                if !auto.installed {
+                    r.on_disabled_hover_text(s.autostart_needs_install);
+                    ui.label(
+                        RichText::new(s.autostart_needs_install)
+                            .color(GRAY)
+                            .size(12.0),
+                    );
+                } else if auto.busy {
+                    ui.spinner();
+                } else if auto.disabled_by_windows {
+                    ui.label(
+                        RichText::new(s.autostart_disabled_by_windows)
+                            .color(YELLOW)
+                            .size(12.0),
+                    );
+                }
+            });
+
+            let mut v = snap.settings.run_as_admin;
+            if ui.checkbox(&mut v, s.run_as_admin_always).changed() {
+                patch(SettingsPatch {
+                    run_as_admin: Some(v),
+                    ..Default::default()
+                });
+            }
+            let mut v = snap.settings.auto_update_check;
+            if ui.checkbox(&mut v, s.auto_update).changed() {
+                patch(SettingsPatch {
+                    auto_update_check: Some(v),
+                    ..Default::default()
+                });
+            }
+        });
+    }
+
+    /// "เกี่ยวกับ": เวอร์ชัน, ลิงก์ GitHub, สถานะอัปเดต (ติดตั้งเฉพาะเมื่อผู้ใช้กด)
+    fn about_card(&self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let s = i18n::t();
+        let u = &snap.update;
+        let cmd = |c| self.ctl.action(LocalAction::Command(c));
+        card(ui, |ui| {
+            ui.label(RichText::new(s.about).size(16.0).strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(fill(s.about_version, &snap.app_version));
+                ui.label(RichText::new("·").color(GRAY));
+                ui.hyperlink_to(s.github_link, GITHUB_URL);
+            });
+            if u.working {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(s.update_working);
+                });
+            } else if let Some(v) = &u.available {
+                ui.label(
+                    RichText::new(fill(s.update_available, v))
+                        .color(GREEN)
+                        .strong(),
+                );
+                if u.portable {
+                    ui.label(RichText::new(s.update_portable_hint).color(GRAY).size(12.0));
+                }
+                ui.horizontal(|ui| {
+                    if u.portable {
+                        if ui.button(s.update_release_page).clicked() {
+                            cmd(AppCommand::OpenReleasePage);
+                        }
+                    } else {
+                        if ui
+                            .button(RichText::new(s.update_install).strong())
+                            .clicked()
+                        {
+                            cmd(AppCommand::InstallUpdate);
+                        }
+                        if ui.button(s.update_release_page).clicked() {
+                            cmd(AppCommand::OpenReleasePage);
+                        }
+                    }
+                    if ui.button(s.update_skip).clicked() {
+                        self.ctl.action(LocalAction::SkipUpdate);
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    if u.checking {
+                        ui.spinner();
+                        ui.label(s.update_checking);
+                    } else {
+                        if ui.button(s.check_update).clicked() {
+                            cmd(AppCommand::CheckUpdate);
+                        }
+                        if u.checked && u.error.is_none() {
+                            ui.label(RichText::new(s.update_latest).color(GRAY));
+                        }
+                    }
+                });
+            }
+            if let Some(e) = &u.error {
+                ui.label(RichText::new(e).color(YELLOW).size(12.0));
             }
         });
     }
@@ -504,9 +681,11 @@ impl eframe::App for QtApp {
                     self.header(ui, &snap);
                     self.mode_row(ui, &snap);
                     self.notice(ui, &snap);
+                    self.paused_banner(ui, &snap);
                     self.connect_card(ui, &snap);
                     self.devices_card(ui, &snap);
                     self.settings_card(ui, &snap);
+                    self.about_card(ui, &snap);
                     self.footer(ui);
                 });
         });

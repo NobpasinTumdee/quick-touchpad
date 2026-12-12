@@ -80,10 +80,13 @@ mod tests {
 
     #[test]
     fn encodes_url() {
-        let qr = QrImage::new("http://192.168.1.10:47888/#pin=1234").unwrap();
+        let qr = QrImage::new("http://192.168.1.10:47888/#p=AAECAwQFBgcICQoLDA0ODw").unwrap();
         assert!(qr.width >= 21);
         assert_eq!(qr.dark.len(), qr.width * qr.width);
         assert!(qr.dark.iter().any(|d| *d));
-        assert_eq!(qr.text(), "http://192.168.1.10:47888/#pin=1234");
+        assert_eq!(
+            qr.text(),
+            "http://192.168.1.10:47888/#p=AAECAwQFBgcICQoLDA0ODw"
+        );
     }
 }

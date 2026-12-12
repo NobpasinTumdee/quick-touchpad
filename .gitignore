@@ -1,2 +1,15 @@
 /target
+/dist
+/tools/sign/target
 *.bak-*
+
+# คีย์ลับ — ห้ามเข้า repo เด็ดขาด (signing key อยู่ที่ %USERPROFILE%\.quick-touchpad-signing\)
+*.key
+*.pem
+*.pfx
+*.p12
+.env
+.env.*
+
+# Inno Setup ภาษาไทย (ดาวน์โหลดแยก — ดู installer/README)
+/installer/Languages/

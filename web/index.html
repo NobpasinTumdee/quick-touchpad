@@ -44,6 +44,10 @@
       </button>
     </header>
     <p id="audio-status" class="audio-status" role="status" hidden></p>
+    <div id="bookmark-tip" class="bookmark-tip" role="note" hidden>
+      <p data-i18n="bookmarkTip"></p>
+      <button id="bookmark-ok" class="kbd-chip" type="button" data-i18n="gotIt"></button>
+    </div>
     <section id="pad" class="pad">
       <p id="pad-hint" class="pad-hint" data-i18n="padHint" hidden></p>
     </section>
@@ -105,6 +109,8 @@
     </section>
   </div>
 
+  <script src="/vendor/nacl-fast.js"></script>
+  <script src="/qt-crypto.js"></script>
   <script src="/kbd-core.js"></script>
   <script src="/audio.js"></script>
   <script src="/app.js"></script>

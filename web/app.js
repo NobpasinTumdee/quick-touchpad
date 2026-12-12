@@ -1,10 +1,10 @@
 // Quick Touchpad — mobile web client (vanilla JS, ไม่มี build step, ไม่โหลดอะไรจากภายนอก)
-// protocol: ดู docs/PROTOCOL.md
+// protocol: ดู docs/PROTOCOL.md (v3: ทุกข้อความเข้ารหัสด้วย web/qt-crypto.js)
 'use strict';
 
 // ===================== ค่าคงที่ที่ปรับจูนได้ =====================
 const CFG = {
-  PROTOCOL: 2,
+  PROTOCOL: 3,
   // ท่าทาง
   TAP_MAX_MOVE_PX: 10,        // ขยับรวมน้อยกว่านี้ = แตะ
   TAP_MAX_MS: 250,            // นิ้วแตะจอไม่เกินนี้ = แตะ
@@ -30,13 +30,16 @@ const CFG = {
   LIVE_IDLE_RESET_MS: 3000,   // โหมดพิมพ์สด: ว่างนานเท่านี้ → ล้างช่องพิมพ์ (เมื่อไม่ได้ composing)
   I16_MAX: 32767,
   DEFAULT_SETTINGS: { sensitivity: 1.6, scrollSpeed: 1.5, naturalScroll: true, tapToDrag: true, audioLatency: 'normal', kbdMode: 'live', kbdEnterAfter: false },
-  STORAGE: { token: 'qt.token', deviceId: 'qt.deviceId', pcName: 'qt.pcName', settings: 'qt.settings', hintSeen: 'qt.hintSeen' },
+  // qt.token = v0.3 (ไม่เข้ารหัส) — เจอแล้วลบทิ้งและขอให้จับคู่ใหม่
+  STORAGE: { device: 'qt.device', key: 'qt.key', legacyToken: 'qt.token', legacyDeviceId: 'qt.deviceId', pcName: 'qt.pcName', settings: 'qt.settings', hintSeen: 'qt.hintSeen', bookmarkSeen: 'qt.bookmarkSeen' },
 };
 
 // ข้อความ protocol (ต้องตรงกับ src/protocol.rs)
 const MSG = { MOVE: 0x01, BUTTON: 0x02, CLICK: 0x03, SCROLL: 0x04, PING: 0x09, PONG: 0x0A };
 const BTN = { LEFT: 0, RIGHT: 1, MIDDLE: 2 };
 const CLOSE_UNPAIRED = 4001;
+const CLOSE_DECRYPT = 4002; // ข้อความเสีย/ถูกแก้ → ต่อใหม่ (ไม่ใช่ยกเลิกการจับคู่)
+const QC = window.QtCrypto;
 
 // ===================== ข้อความ UI =====================
 const STRINGS = {
@@ -51,6 +54,13 @@ const STRINGS = {
     badRequest: 'PIN ต้องเป็นตัวเลข 4 หลัก',
     cannotConnect: 'เชื่อมต่อ PC ไม่ได้ — ตรวจว่ามือถืออยู่ Wi-Fi/VPN เดียวกับ PC และโปรแกรมเปิดอยู่',
     unpairedByPc: 'PC ยกเลิกการจับคู่แล้ว กรุณาใส่ PIN ใหม่',
+    securityUpdate: 'อัปเดตความปลอดภัย — กรุณาจับคู่ใหม่ 1 ครั้ง',
+    pairingClosed: 'เปิดหน้าต่าง Quick Touchpad บน PC ก่อน',
+    qrUsed: 'QR นี้ใช้ไปแล้ว — สแกน QR ใหม่บนหน้าต่างของ PC หรือใส่ PIN',
+    pcNotVerified: 'ยืนยันตัวตนของ PC ไม่ผ่าน — ไม่ได้บันทึกการจับคู่ (อาจมีคนดักกลางทาง) ลองใหม่อีกครั้ง',
+    pausedByPc: 'PC หยุดรับคำสั่งชั่วคราว',
+    bookmarkTip: 'บันทึก bookmark หรือเพิ่มลงหน้าจอหลัก แล้วเปิดได้ทันทีทุกครั้งที่ PC เปิดอยู่',
+    gotIt: 'เข้าใจแล้ว',
     serverError: 'PC ตอบกลับผิดปกติ ลองใหม่อีกครั้ง',
     connected: 'เชื่อมต่อแล้ว · {pc}',
     reconnecting: 'กำลังเชื่อมต่อใหม่…',
@@ -104,6 +114,13 @@ const STRINGS = {
     badRequest: 'The PIN must be 4 digits',
     cannotConnect: 'Cannot reach the PC — make sure the phone is on the same Wi-Fi/VPN and the app is running',
     unpairedByPc: 'The PC removed this device. Please enter a new PIN',
+    securityUpdate: 'Security update — please pair once more',
+    pairingClosed: 'Open the Quick Touchpad window on the PC first',
+    qrUsed: 'This QR code was already used — scan the new one on the PC or enter the PIN',
+    pcNotVerified: 'Could not verify the PC — pairing was not saved (someone may be intercepting). Try again',
+    pausedByPc: 'The PC paused input',
+    bookmarkTip: 'Bookmark this page or add it to your home screen to open it any time the PC is on',
+    gotIt: 'Got it',
     serverError: 'Unexpected reply from the PC, please try again',
     connected: 'Connected · {pc}',
     reconnecting: 'Reconnecting…',
@@ -182,16 +199,34 @@ function clampI16(v) { return clamp(Math.trunc(v), -CFG.I16_MAX, CFG.I16_MAX); }
 function vibrate() { try { if (navigator.vibrate) navigator.vibrate(CFG.VIBRATE_MS); } catch (_) { /* ignore */ } }
 
 // ===================== state =====================
+/// อ่านการจับคู่ที่บันทึกไว้ — {deviceId, key} หรือ null
+function loadPairing() {
+  const id = store.get(CFG.STORAGE.device);
+  const key = QC.unb64(store.get(CFG.STORAGE.key) || '', 32);
+  return id && /^[0-9a-f]{1,32}$/.test(id) && key ? { deviceId: id, key } : null;
+}
+/// v0.3 เก็บ token แบบไม่เข้ารหัส — ลบทิ้ง คืน true ถ้าเคยมี
+function dropLegacyToken() {
+  const had = store.get(CFG.STORAGE.legacyToken) !== null;
+  store.del(CFG.STORAGE.legacyToken);
+  store.del(CFG.STORAGE.legacyDeviceId);
+  return had;
+}
+
 const app = {
-  token: store.get(CFG.STORAGE.token),
+  pairing: loadPairing(),   // {deviceId, key: Uint8Array(32)} — key คือ K (ความลับ, อยู่ใน localStorage ของหน้านี้เท่านั้น)
   pcName: store.get(CFG.STORAGE.pcName) || '',
   settings: loadSettings(),
+  keyboardAllowed: true,    // จาก hello/state ของ PC
+  paused: false,
 };
 
 // ===================== การเชื่อมต่อ =====================
 const conn = {
   ws: null,
-  connected: false,       // ได้รับ hello แล้ว
+  connected: false,       // ได้รับ hello (เข้ารหัส) แล้ว
+  cipher: null,           // QtCrypto.SessionCipher หลังตอบ challenge
+  unpairedConfirmed: false, // PC ยืนยันการยกเลิกจับคู่ด้วยข้อความที่เข้ารหัส (close 4001 อย่างเดียวปลอมได้)
   everConnected: false,
   startedAt: 0,
   lastRx: 0,
@@ -203,13 +238,39 @@ const conn = {
 
 function wsUrl() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  return proto + '://' + location.host + '/ws?t=' + encodeURIComponent(app.token || '');
+  return proto + '://' + location.host + '/ws?d=' + encodeURIComponent(app.pairing ? app.pairing.deviceId : '');
+}
+
+/// ข้อความ JSON (เข้ารหัส) จาก PC: hello / state
+function onServerJson(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'unpaired') { conn.unpairedConfirmed = true; return; }
+  if (msg.type === 'hello' || msg.type === 'state') {
+    if (msg.type === 'hello') {
+      conn.connected = true;
+      conn.everConnected = true;
+      conn.backoff = CFG.RECONNECT_MIN_MS;
+      if (msg.pc_name) { app.pcName = String(msg.pc_name); store.set(CFG.STORAGE.pcName, app.pcName); }
+    }
+    app.keyboardAllowed = msg.keyboard !== false;
+    app.paused = msg.paused === true;
+    applyPcState();
+    updateStatus();
+  }
+}
+
+/// ซ่อน ⌨ เมื่อ PC ปิดคีย์บอร์ด, ปล่อยปุ่มที่ค้างเมื่อ PC หยุดรับคำสั่ง
+function applyPcState() {
+  const kb = $('kbd-btn');
+  kb.hidden = !app.keyboardAllowed;
+  if (!app.keyboardAllowed) kbd.close();
+  if (app.paused) { gestures.resetAll(false); buttons.resetAll(false); kbd.releaseMods(false); }
 }
 
 function connect() {
   clearTimeout(conn.reconnectTimer);
   conn.reconnectTimer = 0;
-  if (conn.stopped || !app.token) return;
+  if (conn.stopped || !app.pairing) return;
   if (conn.ws) return; // กำลังต่อ / ต่ออยู่แล้ว
   let sock;
   try {
@@ -224,30 +285,45 @@ function connect() {
   conn.lastRx = now();
   updateStatus();
 
+  const pairingAtStart = app.pairing;
   sock.onmessage = (e) => {
     if (conn.ws !== sock) return;
     conn.lastRx = now();
     if (typeof e.data === 'string') {
+      // ข้อความเดียวที่ไม่เข้ารหัสคือ challenge (ก่อนยืนยันตัวตน)
+      if (conn.cipher) return;
       let msg = null;
       try { msg = JSON.parse(e.data); } catch (_) { return; }
-      if (msg && msg.type === 'hello') {
-        conn.connected = true;
-        conn.everConnected = true;
-        conn.backoff = CFG.RECONNECT_MIN_MS;
-        if (msg.pc_name) { app.pcName = String(msg.pc_name); store.set(CFG.STORAGE.pcName, app.pcName); }
-        updateStatus();
-      }
+      const sn = msg && msg.type === 'challenge' ? QC.unb64(msg.sn, QC.NONCE_BYTES) : null;
+      if (!sn) return;
+      const a = QC.answerChallenge(pairingAtStart.key, 'ws', sn);
+      conn.cipher = a.cipher;
+      try { sock.send(a.msg); } catch (_) { /* onclose จะตามมา */ }
+      return;
     }
-    // binary: pong (0x0A) — แค่อัปเดต lastRx ก็พอ
+    if (!conn.cipher) return;
+    const m = conn.cipher.openMsg(e.data);
+    if (m === null) {
+      // ถอดไม่ผ่าน (ถูกแก้กลางทาง) → ทิ้ง connection แล้วต่อใหม่
+      dropConnection();
+      scheduleReconnect();
+      return;
+    }
+    if (m.json) onServerJson(m.json);
+    // m.bin: pong (0x0A) — แค่อัปเดต lastRx ก็พอ
   };
   sock.onclose = (e) => {
     if (conn.ws !== sock) return;
+    const confirmed = conn.unpairedConfirmed;
     dropConnection();
     if (e.code === CLOSE_UNPAIRED) {
-      unpair(t('unpairedByPc'));
+      if (confirmed) unpair(t('unpairedByPc'));
+      // 4001 ที่ไม่มีข้อความยืนยัน (PC ไม่รู้จักมือถือนี้ — หรือมีคนปลอม close code):
+      // ไปหน้าจับคู่แต่**ไม่ลบกุญแจ** — เปิดหน้าใหม่จะลองเชื่อมต่อด้วยกุญแจเดิมอีกครั้ง
+      else { PcAudio.stop(); kbd.close(); showPair(t('unpairedByPc')); }
       return;
     }
-    scheduleReconnect();
+    scheduleReconnect(); // รวม 4002 (ข้อความเสีย) → ต่อใหม่
   };
   sock.onerror = () => { /* onclose จะตามมาเสมอ */ };
 }
@@ -257,6 +333,8 @@ function dropConnection() {
   const sock = conn.ws;
   conn.ws = null;
   conn.connected = false;
+  conn.cipher = null;
+  conn.unpairedConfirmed = false;
   if (sock) {
     sock.onmessage = sock.onclose = sock.onerror = null;
     try { sock.close(); } catch (_) { /* ignore */ }
@@ -317,8 +395,10 @@ function stopConnection() {
 /// ส่งเฉพาะตอนเชื่อมต่ออยู่ — ไม่เชื่อมต่อ = ทิ้ง (ห้ามเก็บเข้าคิว)
 function sendRaw(bytes) {
   const sock = conn.ws;
-  if (!sock || !conn.connected || sock.readyState !== WebSocket.OPEN) return false;
-  try { sock.send(bytes); return true; } catch (_) { return false; }
+  if (!sock || !conn.connected || !conn.cipher || sock.readyState !== WebSocket.OPEN) return false;
+  const boxed = conn.cipher.sealBin(bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes);
+  if (!boxed) return false;
+  try { sock.send(boxed); return true; } catch (_) { return false; }
 }
 function sendXY(type, dx, dy) {
   const b = new DataView(new ArrayBuffer(5));
@@ -568,7 +648,10 @@ function showView(name) {
 
 function updateStatus() {
   const dot = $('status-dot'), text = $('status-text');
-  if (conn.connected) {
+  if (conn.connected && app.paused) {
+    dot.className = 'dot paused';
+    text.textContent = t('pausedByPc');
+  } else if (conn.connected) {
     dot.className = 'dot ok';
     text.textContent = t('connected', { pc: app.pcName || 'PC' });
   } else {
@@ -585,6 +668,7 @@ function hideHint() {
 function showPad() {
   showView('pad');
   $('pad-hint').hidden = store.get(CFG.STORAGE.hintSeen) === '1';
+  $('bookmark-tip').hidden = store.get(CFG.STORAGE.bookmarkSeen) === '1';
   updateStatus();
   startConnection();
 }
@@ -604,9 +688,10 @@ function showPair(message, isInfo) {
 function unpair(message) {
   PcAudio.stop();
   kbd.close();
-  app.token = null;
-  store.del(CFG.STORAGE.token);
-  store.del(CFG.STORAGE.deviceId);
+  app.pairing = null;
+  store.del(CFG.STORAGE.device);
+  store.del(CFG.STORAGE.key);
+  dropLegacyToken();
   showPair(message);
 }
 
@@ -623,47 +708,85 @@ function fetchInfo() {
     .catch(() => { /* แสดงข้อความตอนกดจับคู่แทน */ });
 }
 
+async function postJson(path, obj) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(obj),
+    cache: 'no-store',
+  });
+  let body = null;
+  try { body = await res.json(); } catch (_) { body = null; }
+  return { res, body };
+}
+
+/// ข้อความเมื่อจับคู่ไม่สำเร็จ (`mode` = 'qr' | 'pin')
+function pairErrorText(res, body, mode) {
+  const err = body && body.error;
+  if (!res) return t('cannotConnect');
+  if (err === 'pairing_closed') return t('pairingClosed');
+  if (err === 'locked') return t('locked');
+  if (res.status === 401) {
+    if (mode === 'qr') return t('qrUsed');
+    return t('wrongPin', { n: body && body.attempts_left != null ? body.attempts_left : '?' });
+  }
+  if (res.status === 400 && mode === 'pin') return t('badRequest');
+  return t('serverError');
+}
+
 let pairing = false;
-async function pair(pin) {
+/// จับคู่ (protocol v3) — secret: Uint8Array 16 ไบต์จาก QR หรือ PIN (string)
+/// บันทึกการจับคู่ก็ต่อเมื่อ PC พิสูจน์ได้ว่ารู้ secret เดียวกัน (proof_s ถูกต้อง)
+async function pair(secret, mode) {
   if (pairing) return;
   pairing = true;
   const input = $('pin-input'), msg = $('pair-message');
   input.disabled = true;
   msg.classList.add('info');
   msg.textContent = t('pairing');
-  let res = null, body = null;
+  let text = null;
   try {
-    res = await fetch('/api/pair', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin }),
-      cache: 'no-store',
-    });
-    try { body = await res.json(); } catch (_) { body = null; }
+    const kp = QC.keyPair();
+    const r1 = await postJson('/api/pair/start', { cpk: QC.b64(kp.publicKey) });
+    const spk = r1.res.ok && r1.body ? QC.unb64(r1.body.spk, 32) : null;
+    const sn = r1.res.ok && r1.body ? QC.unb64(r1.body.sn, QC.NONCE_BYTES) : null;
+    const step = spk && sn ? QC.pairStep(kp, spk, sn, secret) : null;
+    if (!r1.res.ok || !step || typeof r1.body.pair_id !== 'string') {
+      text = pairErrorText(r1.res, r1.body, mode);
+    } else {
+      const r2 = await postJson('/api/pair/finish', { pair_id: r1.body.pair_id, mode, proof_c: QC.b64(step.proofC) });
+      const proofS = r2.res.ok && r2.body ? QC.unb64(r2.body.proof_s, 64) : null;
+      const deviceId = r2.body && typeof r2.body.device_id === 'string' ? r2.body.device_id : '';
+      if (!r2.res.ok) {
+        text = pairErrorText(r2.res, r2.body, mode);
+      } else {
+        const key = proofS ? step.verify(proofS) : null;
+        if (!key || !/^[0-9a-f]{1,32}$/.test(deviceId)) {
+          text = t('pcNotVerified'); // ไม่บันทึกอะไรเลย
+        } else {
+          dropLegacyToken();
+          app.pairing = { deviceId, key };
+          store.set(CFG.STORAGE.device, deviceId);
+          store.set(CFG.STORAGE.key, QC.b64(key));
+          store.del(CFG.STORAGE.bookmarkSeen); // แสดงคำแนะนำ bookmark อีกครั้งหลังจับคู่
+          if (r2.body.pc_name) { app.pcName = String(r2.body.pc_name); store.set(CFG.STORAGE.pcName, app.pcName); }
+        }
+      }
+    }
   } catch (_) {
-    res = null;
+    text = t('cannotConnect');
   }
   pairing = false;
   input.disabled = false;
   msg.classList.remove('info');
-
-  if (res && res.ok && body && body.token) {
-    app.token = String(body.token);
-    store.set(CFG.STORAGE.token, app.token);
-    if (body.device_id) store.set(CFG.STORAGE.deviceId, String(body.device_id));
-    if (body.pc_name) { app.pcName = String(body.pc_name); store.set(CFG.STORAGE.pcName, app.pcName); }
+  input.value = '';
+  if (text === null) {
     msg.textContent = '';
-    input.value = '';
     input.blur();
     showPad();
     return;
   }
-  input.value = '';
-  if (!res) msg.textContent = t('cannotConnect');
-  else if (res.status === 401) msg.textContent = t('wrongPin', { n: body && body.attempts_left != null ? body.attempts_left : '?' });
-  else if (res.status === 423) msg.textContent = t('locked');
-  else if (res.status === 400) msg.textContent = t('badRequest');
-  else msg.textContent = t('serverError');
+  msg.textContent = text;
   input.focus();
 }
 
@@ -672,13 +795,17 @@ function initPairView() {
   input.addEventListener('input', () => {
     const digits = input.value.replace(/\D/g, '').slice(0, 4);
     if (input.value !== digits) input.value = digits;
-    if (digits.length === 4) pair(digits); // ส่งอัตโนมัติเมื่อครบ 4 หลัก
+    if (digits.length === 4) pair(digits, 'pin'); // ส่งอัตโนมัติเมื่อครบ 4 หลัก
   });
   const ua = navigator.userAgent || '';
   const isIOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
   const standalone = window.navigator.standalone === true ||
     (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
   $('ios-help').hidden = !(isIOS && !standalone);
+  $('bookmark-ok').addEventListener('click', () => {
+    $('bookmark-tip').hidden = true;
+    store.set(CFG.STORAGE.bookmarkSeen, '1');
+  });
 }
 
 // ===================== ตั้งค่า =====================
@@ -739,7 +866,7 @@ function initAudio() {
     status.textContent = key ? t(key) : '';
     status.classList.toggle('warn', st === 'disabled' || st === 'unsupported' || st === 'needTap');
   };
-  PcAudio.init({ getToken: () => app.token, onState: render, latency: app.settings.audioLatency });
+  PcAudio.init({ getPairing: () => app.pairing, onState: render, latency: app.settings.audioLatency });
   render('off');
   // เปิดเสียงได้เฉพาะจากการแตะ (นโยบาย autoplay) — โหลดหน้าใหม่ = ปิดเสมอ
   btn.addEventListener('click', () => PcAudio.toggle());
@@ -1164,16 +1291,24 @@ function initLifecycle() {
   document.addEventListener('gesturestart', (e) => e.preventDefault());
 }
 
-/// สแกน QR: http://ip:port/#pin=1234 → จับคู่อัตโนมัติ แล้วลบ hash — คืน true ถ้าเจอ PIN
+/// สแกน QR: http://ip:port/#p=<secret 16 ไบต์ base64url> → จับคู่อัตโนมัติ แล้วลบ hash — คืน true ถ้าเจอ
+/// (`#pin=1234` แบบเดิมยังใช้ได้ — จับคู่แบบ PIN)
 function pairFromHash() {
-  const m = /(?:^#|&)pin=(\d{4})(?:&|$)/.exec(location.hash);
+  const qr = /(?:^#|&)p=([A-Za-z0-9_-]{22})(?:&|$)/.exec(location.hash);
+  const pin = /(?:^#|&)pin=(\d{4})(?:&|$)/.exec(location.hash);
   if (location.hash) {
     try { history.replaceState(null, '', location.pathname + location.search); } catch (_) { /* ignore */ }
   }
-  if (!m) return false;
+  const secret = qr ? QC.unb64(qr[1], 16) : null;
+  if (secret) {
+    showPair('');
+    pair(secret, 'qr');
+    return true;
+  }
+  if (!pin) return false;
   showPair('');
-  $('pin-input').value = m[1];
-  pair(m[1]);
+  $('pin-input').value = pin[1];
+  pair(pin[1], 'pin');
   return true;
 }
 
@@ -1190,7 +1325,8 @@ function main() {
   window.addEventListener('hashchange', pairFromHash);
 
   if (pairFromHash()) return;
-  if (app.token) showPad();
+  if (app.pairing) showPad();
+  else if (dropLegacyToken()) showPair(t('securityUpdate'), true);
   else showPair('');
 }
 

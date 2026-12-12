@@ -7,12 +7,76 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// อุปกรณ์ที่จับคู่แล้ว
+/// กุญแจของอุปกรณ์ (`K` 32 ไบต์) — Debug ไม่แสดงค่า
+///
+/// `Sealed` = blob ของ DPAPI ที่ถอดไม่ได้ตอนโหลด (ไฟล์ย้ายมาจากเครื่อง/บัญชีอื่น หรือ DPAPI ใช้ไม่ได้ชั่วคราว
+/// เช่น roaming profile / domain controller ติดต่อไม่ได้) — อุปกรณ์นั้นใช้ไม่ได้และไม่แสดง แต่**เก็บ blob เดิมไว้**
+/// เขียนกลับตามเดิม เพื่อให้กลับมาใช้ได้เมื่อ DPAPI ถอดได้อีกครั้ง
+#[derive(Clone, PartialEq, Eq)]
+pub enum DeviceKey {
+    Plain([u8; 32]),
+    Sealed(String),
+}
+
+impl std::fmt::Debug for DeviceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(_) => f.write_str("DeviceKey(..)"),
+            Self::Sealed(_) => f.write_str("DeviceKey(sealed)"),
+        }
+    }
+}
+
+/// serde ของกุญแจ: เขียนเป็น base64 ของ DPAPI blob, อ่านแล้วถอดไม่ได้ → `Sealed` (ไม่ถือว่าไฟล์เสีย)
+mod protected {
+    use super::DeviceKey;
+    use crate::dpapi;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(key: &Option<DeviceKey>, s: S) -> Result<S::Ok, S::Error> {
+        match key {
+            None => s.serialize_none(),
+            Some(DeviceKey::Sealed(blob)) => s.serialize_str(blob),
+            Some(DeviceKey::Plain(k)) => {
+                let sealed = dpapi::protect(k)
+                    .ok_or_else(|| serde::ser::Error::custom("DPAPI CryptProtectData failed"))?;
+                s.serialize_str(&STANDARD.encode(sealed))
+            }
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DeviceKey>, D::Error> {
+        let Some(text) = Option::<String>::deserialize(d)? else {
+            return Ok(None);
+        };
+        let key = STANDARD
+            .decode(text.as_bytes())
+            .ok()
+            .and_then(|b| dpapi::unprotect(&b))
+            .and_then(|plain| <[u8; 32]>::try_from(plain.as_slice()).ok());
+        Ok(Some(match key {
+            Some(k) => DeviceKey::Plain(k),
+            None => {
+                // ไม่ log ค่า
+                eprintln!(
+                    "[store] a device key cannot be decrypted on this account — device unavailable"
+                );
+                DeviceKey::Sealed(text)
+            }
+        }))
+    }
+}
+
+/// อุปกรณ์ที่จับคู่แล้ว (schema v3)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
     pub name: String,
-    pub token: String,
+    /// `K` — เข้ารหัส DPAPI ในไฟล์ (ใช้ [`Device::key`] อ่าน)
+    #[serde(rename = "key_dpapi", with = "protected", default)]
+    pub key: Option<DeviceKey>,
     /// unix seconds
     #[serde(default)]
     pub paired_at: u64,
@@ -21,24 +85,42 @@ pub struct Device {
     pub last_seen: u64,
 }
 
-/// การตั้งค่าฝั่ง PC (schema v2)
+impl Device {
+    /// กุญแจที่ใช้งานได้ (`None` = ถอด DPAPI ไม่ได้ / ไม่มี)
+    pub fn key(&self) -> Option<[u8; 32]> {
+        match &self.key {
+            Some(DeviceKey::Plain(k)) => Some(*k),
+            _ => None,
+        }
+    }
+
+    /// อุปกรณ์ที่ใช้งานได้ (แสดงใน UI / เชื่อมต่อได้)
+    pub fn usable(&self) -> bool {
+        self.key().is_some()
+    }
+}
+
+/// การตั้งค่าฝั่ง PC (field ใหม่ต้องมีค่าเริ่มต้น — ไฟล์เก่าอ่านได้เสมอ)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// อนุญาตให้มือถือฟังเสียงจาก PC (ปิด → ตัด audio socket ทั้งหมดด้วย 4003)
     pub allow_audio: bool,
-    /// เปิดโปรแกรมแบบผู้ดูแลระบบทุกครั้ง (relaunch ด้วย `runas` ตอนเริ่ม)
+    /// อนุญาตคีย์บอร์ดจากมือถือ (ปิด → server ignore `0x10–0x12`, มือถือซ่อนปุ่ม ⌨)
+    pub allow_keyboard: bool,
+    /// เปิดโปรแกรมแบบผู้ดูแลระบบทุกครั้ง (relaunch ด้วย `runas` ตอนเริ่ม / task แบบ Highest เมื่อเปิดพร้อม Windows)
     pub run_as_admin: bool,
-    /// แสดง balloon "ยังทำงานอยู่ที่ tray" ไปแล้ว (แสดงครั้งเดียว)
-    pub tray_hint_shown: bool,
+    /// ตรวจหาอัปเดตอัตโนมัติ (1 นาทีหลังเปิด แล้วทุก 24 ชั่วโมง)
+    pub auto_update_check: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             allow_audio: true,
+            allow_keyboard: true,
             run_as_admin: false,
-            tray_hint_shown: false,
+            auto_update_check: true,
         }
     }
 }
@@ -57,6 +139,9 @@ pub struct Data {
     pub devices: Vec<Device>,
     #[serde(default)]
     pub settings: Settings,
+    /// "ข้ามเวอร์ชันนี้" ของการอัปเดต (เช่น "0.4.1")
+    #[serde(default)]
+    pub skipped_version: Option<String>,
 }
 
 fn default_port() -> u16 {
@@ -72,6 +157,7 @@ impl Default for Data {
             preferred_ip: None,
             devices: Vec::new(),
             settings: Settings::default(),
+            skipped_version: None,
         }
     }
 }
@@ -124,7 +210,19 @@ pub fn migrate(mut value: serde_json::Value) -> Result<Data, String> {
         }
         version = 2;
     }
-    // ขั้นต่อไป: if version == 2 { /* แปลง obj */ version = 3; }
+    if version == 2 {
+        // v2 → v3 (protocol v3): token แบบเดิมใช้กับการเข้ารหัสใหม่ไม่ได้ และเป็นข้อความธรรมดา
+        // → ลบอุปกรณ์ทั้งหมด (มือถือจะขึ้น "อัปเดตความปลอดภัย — กรุณาจับคู่ใหม่ 1 ครั้ง")
+        obj.insert("devices".into(), serde_json::json!([]));
+        if let Some(settings) = obj
+            .get_mut("settings")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            settings.remove("tray_hint_shown");
+        }
+        version = 3;
+    }
+    // ขั้นต่อไป: if version == 3 { /* แปลง obj */ version = 4; }
 
     // version > SCHEMA_VERSION (ไฟล์จากเวอร์ชันที่ใหม่กว่า): อ่านเท่าที่รู้จัก field ที่ไม่รู้จักถูกข้าม
     // ข้อมูลที่เราจะเขียนกลับมีรูปแบบของ SCHEMA_VERSION ปัจจุบันเสมอ จึงตั้งเลขให้ตรง
@@ -168,7 +266,11 @@ pub fn load(path: &Path) -> Loaded {
         .map_err(|e| e.to_string())
         .and_then(migrate);
     match parsed {
-        Ok(data) => Loaded { data, backup: None },
+        Ok(mut data) => {
+            // ไม่มีกุญแจเลย = ข้อมูลเสีย ทิ้ง; ถอดไม่ได้ (Sealed) = เก็บไว้แต่ใช้ไม่ได้
+            data.devices.retain(|d| d.key.is_some());
+            Loaded { data, backup: None }
+        }
         Err(err) => {
             eprintln!("[store] {} is corrupted: {err}", path.display());
             let mut backup = path.as_os_str().to_owned();
@@ -189,19 +291,51 @@ pub fn load(path: &Path) -> Loaded {
     }
 }
 
+/// เป็น reparse point (junction / symlink) ไหม — ไม่มีไฟล์ = ไม่ใช่
+fn is_reparse_point(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+}
+
 /// บันทึกแบบ atomic: เขียน `data.json.tmp` → flush → rename ทับไฟล์เดิม
+///
+/// ไม่เขียนถ้าโฟลเดอร์ข้อมูลหรือไฟล์เป็น junction/symlink (S26: โปรเซส elevated ถูกหลอกให้เขียนทับไฟล์อื่น)
 pub fn save(path: &Path, data: &Data) -> std::io::Result<()> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
         std::fs::create_dir_all(dir)?;
+        if is_reparse_point(dir) {
+            return Err(std::io::Error::other(
+                "data folder is a junction/symlink — refusing to write",
+            ));
+        }
     }
     let json = serde_json::to_vec_pretty(data).map_err(std::io::Error::other)?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    if is_reparse_point(path) || is_reparse_point(&tmp) {
+        return Err(std::io::Error::other(
+            "data file is a junction/symlink — refusing to write",
+        ));
+    }
+    // ไฟล์ tmp ค้างจากครั้งก่อน → ลบ แล้วสร้างใหม่แบบ create_new (ไม่เขียนผ่านลิงก์ที่ถูกวางไว้)
+    let _ = std::fs::remove_file(&tmp);
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         f.write_all(&json)?;
         f.sync_all()?;
     }
@@ -222,15 +356,17 @@ mod tests {
             devices: vec![Device {
                 id: "a1b2c3d4".into(),
                 name: "iPhone".into(),
-                token: "ab".repeat(32),
+                key: Some(DeviceKey::Plain([0xab; 32])),
                 paired_at: 1_765_100_000,
                 last_seen: 1_765_100_000,
             }],
             settings: Settings {
                 allow_audio: false,
+                allow_keyboard: false,
                 run_as_admin: true,
-                tray_hint_shown: true,
+                auto_update_check: false,
             },
+            skipped_version: Some("0.4.1".into()),
         }
     }
 
@@ -276,7 +412,7 @@ mod tests {
     fn wrong_shape_is_backed_up() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.json");
-        std::fs::write(&path, br#"{"schema_version":1,"devices":"oops"}"#).unwrap();
+        std::fs::write(&path, br#"{"schema_version":3,"devices":"oops"}"#).unwrap();
         let loaded = load(&path);
         assert!(loaded.backup.is_some());
         assert_eq!(loaded.data, Data::default());
@@ -303,11 +439,10 @@ mod tests {
     }
 
     #[test]
-    fn migrate_v1_to_v2_adds_settings() {
+    fn migrate_v1_and_v2_to_v3_drop_plaintext_tokens() {
         let v1 = serde_json::json!({
             "schema_version": 1,
             "port": 47888,
-            "allow_public_ips": false,
             "preferred_ip": "192.168.1.10",
             "devices": [{
                 "id": "a1b2c3d4", "name": "iPhone", "token": "ab",
@@ -315,23 +450,99 @@ mod tests {
             }],
         });
         let d = migrate(v1).unwrap();
-        assert_eq!(d.schema_version, 2);
+        assert_eq!(d.schema_version, 3);
         assert_eq!(d.settings, Settings::default());
-        assert!(d.settings.allow_audio, "ค่าเริ่มต้นต้องอนุญาตเสียง");
-        assert!(!d.settings.run_as_admin);
-        assert!(!d.settings.tray_hint_shown);
-        assert_eq!(d.devices.len(), 1);
+        assert!(
+            d.devices.is_empty(),
+            "token เดิมต้องถูกลบ (จับคู่ใหม่ด้วย protocol v3)"
+        );
         assert_eq!(d.preferred_ip.as_deref(), Some("192.168.1.10"));
+
+        let v2 = serde_json::json!({
+            "schema_version": 2,
+            "devices": [{ "id": "a", "name": "x", "token": "ab", "last_seen": 2 }],
+            "settings": { "allow_audio": false, "run_as_admin": true, "tray_hint_shown": true },
+        });
+        let d = migrate(v2).unwrap();
+        assert!(d.devices.is_empty());
+        assert!(!d.settings.allow_audio && d.settings.run_as_admin);
+        assert!(
+            d.settings.allow_keyboard && d.settings.auto_update_check,
+            "field ใหม่ได้ค่าเริ่มต้น"
+        );
 
         // settings ที่ไม่ใช่ object (ไฟล์ถูกแก้มือ) → แทนด้วยค่าเริ่มต้น ไม่ถือว่าไฟล์เสีย
         let d = migrate(serde_json::json!({ "schema_version": 1, "settings": 5 })).unwrap();
         assert_eq!(d.settings, Settings::default());
-        // v2 ที่มี settings บางส่วน → เติมที่ขาด
-        let d = migrate(serde_json::json!({
-            "schema_version": 2, "settings": { "run_as_admin": true }
-        }))
-        .unwrap();
-        assert!(d.settings.run_as_admin && d.settings.allow_audio);
+    }
+
+    #[test]
+    fn keys_are_dpapi_protected_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save(&path, &sample()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("key_dpapi"));
+        assert!(!text.contains(&"ab".repeat(32)) && !text.contains("token"));
+        #[cfg(windows)]
+        assert!(
+            !std::fs::read(&path)
+                .unwrap()
+                .windows(32)
+                .any(|w| w == [0xab; 32])
+        );
+    }
+
+    #[test]
+    fn undecryptable_key_drops_device_without_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        save(&path, &sample()).unwrap();
+        // จำลองไฟล์ที่ย้ายมาจากเครื่องอื่น: blob ที่ DPAPI ของเราถอดไม่ได้
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["devices"][0]["key_dpapi"] = "AQIDBAUGBwgJCg==".into();
+        let mut second = v["devices"][0].clone();
+        second["id"] = "zz".into();
+        second["key_dpapi"] = serde_json::Value::Null;
+        v["devices"].as_array_mut().unwrap().push(second);
+        std::fs::write(&path, v.to_string()).unwrap();
+        let loaded = load(&path);
+        assert!(loaded.backup.is_none(), "ไม่ใช่ไฟล์เสีย");
+        assert_eq!(loaded.data.devices.len(), 1, "ไม่มีกุญแจเลย → ทิ้ง");
+        #[cfg(windows)]
+        {
+            assert!(!loaded.data.devices[0].usable());
+            // บันทึกกลับ → blob เดิมยังอยู่ (ไม่ถูกเขียนทับเป็น null)
+            save(&path, &loaded.data).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("AQIDBAUGBwgJCg=="));
+        }
+        assert_eq!(loaded.data.settings, sample().settings);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_to_write_through_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("QuickTouchpad");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        if !status.status.success() {
+            return; // สร้าง junction ไม่ได้ในสภาพแวดล้อมนี้
+        }
+        let err = save(&link.join("data.json"), &sample()).unwrap_err();
+        assert!(err.to_string().contains("junction"));
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "ต้องไม่มีไฟล์ถูกเขียน"
+        );
     }
 
     #[test]

@@ -34,7 +34,8 @@ const PcAudio = (() => {
     backoff: AUDIO_CFG.RECONNECT_MIN_MS,
     reconnectTimer: 0,
     pingTimer: 0,
-    getToken: () => null,
+    getPairing: () => null,   // {deviceId, key} จาก app.js
+    cipher: null,             // QtCrypto.SessionCipher หลังตอบ challenge (channel "audio")
     onState: () => {},
   };
 
@@ -50,7 +51,8 @@ const PcAudio = (() => {
 
   function url() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    return proto + '://' + location.host + '/audio?t=' + encodeURIComponent(s.getToken() || '');
+    const p = s.getPairing();
+    return proto + '://' + location.host + '/audio?d=' + encodeURIComponent(p ? p.deviceId : '');
   }
 
   function stopSources() {
@@ -66,6 +68,7 @@ const PcAudio = (() => {
     s.reconnectTimer = s.pingTimer = 0;
     const ws = s.ws;
     s.ws = null;
+    s.cipher = null;
     if (ws) {
       ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
       try { ws.close(); } catch (_) { /* ignore */ }
@@ -90,12 +93,16 @@ const PcAudio = (() => {
       scheduleReconnect();
       return;
     }
-    try { ws.send(new Uint8Array([AUDIO_CFG.PING])); } catch (_) { /* onclose จะตามมา */ }
+    const boxed = s.cipher ? s.cipher.sealBin(new Uint8Array([AUDIO_CFG.PING])) : null;
+    if (!boxed) return;
+    try { ws.send(boxed); } catch (_) { /* onclose จะตามมา */ }
   }
 
   function connect() {
     if (!s.on || s.ws || document.visibilityState === 'hidden') return;
     if (!s.ctx || s.ctx.state !== 'running') { setState('needTap'); return; }
+    const pairing = s.getPairing();
+    if (!pairing || !window.QtCrypto) return;
     let ws;
     try { ws = new WebSocket(url()); } catch (_) { scheduleReconnect(); return; }
     ws.binaryType = 'arraybuffer';
@@ -109,8 +116,23 @@ const PcAudio = (() => {
     ws.onmessage = (e) => {
       if (s.ws !== ws) return;
       s.lastRx = performance.now();
-      if (typeof e.data === 'string') onText(e.data);
-      else if (e.data.byteLength > 1) onFrame(e.data); // 1 byte = pong
+      if (typeof e.data === 'string') {
+        // ข้อความเดียวที่ไม่เข้ารหัสคือ challenge
+        if (s.cipher) return;
+        let msg = null;
+        try { msg = JSON.parse(e.data); } catch (_) { return; }
+        const sn = msg && msg.type === 'challenge' ? window.QtCrypto.unb64(msg.sn, window.QtCrypto.NONCE_BYTES) : null;
+        if (!sn) return;
+        const a = window.QtCrypto.answerChallenge(pairing.key, 'audio', sn);
+        s.cipher = a.cipher;
+        try { ws.send(a.msg); } catch (_) { /* onclose ตามมา */ }
+        return;
+      }
+      if (!s.cipher) return;
+      const m = s.cipher.openMsg(e.data);
+      if (m === null) { closeWs(); setState('loading'); scheduleReconnect(); return; } // ถูกแก้กลางทาง
+      if (m.json) onJson(m.json);
+      else if (m.bin && m.bin.length > 1) onFrame(m.bin.slice().buffer); // copy → byteOffset 0 (Int16Array ต้องเรียงไบต์คู่); 1 byte = pong
     };
     ws.onclose = (e) => {
       if (s.ws !== ws) return;
@@ -134,9 +156,13 @@ const PcAudio = (() => {
   }
 
   // ---------- เล่นเสียง ----------
-  function onText(text) {
-    let msg = null;
-    try { msg = JSON.parse(text); } catch (_) { return; }
+  function onJson(msg) {
+    if (msg && msg.type === 'ready') {
+      // ยืนยันตัวตนสำเร็จ (PC รู้กุญแจ) แต่ยังไม่มี format — PC อาจเงียบอยู่
+      s.backoff = AUDIO_CFG.RECONNECT_MIN_MS;
+      setState('playing');
+      return;
+    }
     if (!msg || msg.type !== 'format') return;
     const rate = Number(msg.sample_rate);
     if (!(rate >= 8000 && rate <= 384000) || msg.channels !== 2 || msg.codec !== 's16le') return;
@@ -222,7 +248,7 @@ const PcAudio = (() => {
 
   return {
     init(opts) {
-      s.getToken = opts.getToken || s.getToken;
+      s.getPairing = opts.getPairing || s.getPairing;
       s.onState = opts.onState || s.onState;
       if (opts.latency) this.setLatency(opts.latency);
       document.addEventListener('visibilitychange', () => {

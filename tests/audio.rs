@@ -1,18 +1,19 @@
 //! Integration test ของ `/audio` ด้วย `AudioSource` ปลอม (คลื่น sine 48 kHz)
 
-use futures_util::{SinkExt, StreamExt};
+mod common;
+
+use common::*;
+use futures_util::StreamExt;
 use quick_touchpad::audio::{AudioHub, AudioSink, AudioSource, CaptureCtl};
+use quick_touchpad::crypto::Channel;
 use quick_touchpad::input::{InputBackend, MouseButton};
-use quick_touchpad::protocol::{self, ClientMsg};
-use quick_touchpad::server::{self, ServerCtx};
-use quick_touchpad::state::{AppState, PairOutcome};
-use quick_touchpad::store::{Data, Loaded};
+use quick_touchpad::protocol::ClientMsg;
+use quick_touchpad::server::ServerCtx;
+use quick_touchpad::state::AppState;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 const GRACE: Duration = Duration::from_millis(400);
 
@@ -73,67 +74,37 @@ struct Srv {
     hub: AudioHub,
     sine: Arc<Sine>,
     mock: Arc<Mock>,
-    token: String,
+    phone: Phone,
 }
 
 async fn start() -> Srv {
-    let state = AppState::new(
-        Loaded {
-            data: Data::default(),
-            backup: None,
-        },
-        None,
-        "TEST-PC".into(),
-    );
-    let pin = state.snapshot().pin;
-    let PairOutcome::Paired { token, .. } = state.try_pair(&pin, "Android") else {
-        panic!("pair")
-    };
+    let state = new_state();
     let sine = Arc::new(Sine::default());
     let hub = AudioHub::with_grace(sine.clone(), GRACE);
     let mock = Arc::new(Mock::default());
-    let ctx = ServerCtx::new(Arc::clone(&state), mock.clone()).with_audio(hub.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(server::serve(listener, ctx));
+    let ctx = ServerCtx::new(Arc::clone(&state), mock.clone())
+        .with_allow_local(true)
+        .with_audio(hub.clone());
+    let addr = serve_ctx(ctx).await;
+    let phone = pair(addr, &state).await;
     Srv {
         addr,
         state,
         hub,
         sine,
         mock,
-        token,
+        phone,
     }
 }
 
-type Ws =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn connect(addr: SocketAddr, path: &str, token: &str) -> Ws {
-    tokio_tungstenite::connect_async(format!("ws://{addr}{path}?t={token}"))
-        .await
-        .unwrap()
-        .0
-}
-
-async fn next(ws: &mut Ws) -> Option<Message> {
-    tokio::time::timeout(Duration::from_secs(3), ws.next())
-        .await
-        .expect("timeout")
-        .and_then(Result::ok)
-}
-
-async fn expect_close(ws: &mut Ws, code: u16) {
-    loop {
-        match next(ws).await {
-            Some(Message::Close(Some(f))) => {
-                assert_eq!(f.code, CloseCode::from(code));
-                return;
-            }
-            Some(Message::Close(None)) | None => panic!("closed without {code}"),
-            Some(_) => continue,
-        }
-    }
+/// เชื่อม `/audio` แล้วรับข้อความแรก (format หรือ ready — พิสูจน์ว่า PC รู้ K)
+async fn listen(srv: &Srv) -> Ws {
+    let mut ws = connect_channel(srv.addr, &srv.phone, Channel::Audio).await;
+    let Plain::Json(v) = ws.recv().await else {
+        panic!("ข้อความแรกต้องเป็น JSON")
+    };
+    assert!(v["type"] == "format" || v["type"] == "ready", "{v}");
+    ws
 }
 
 async fn wait_until(mut f: impl FnMut() -> bool, max: Duration) -> bool {
@@ -148,14 +119,18 @@ async fn wait_until(mut f: impl FnMut() -> bool, max: Duration) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn format_first_then_frames() {
+async fn format_then_encrypted_frames() {
     let srv = start().await;
-    let mut ws = connect(srv.addr, "/audio", &srv.token).await;
-    let Some(Message::Text(t)) = next(&mut ws).await else {
-        panic!("ข้อความแรกต้องเป็น format")
-    };
-    let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
-    assert_eq!(v["type"], "format");
+    let mut ws = connect_channel(srv.addr, &srv.phone, Channel::Audio).await;
+    let mut format = None;
+    while format.is_none() {
+        match ws.recv().await {
+            Plain::Json(v) if v["type"] == "format" => format = Some(v),
+            Plain::Json(v) if v["type"] == "ready" => {}
+            other => panic!("ต้องได้ format ก่อน frame: {other:?}"),
+        }
+    }
+    let v = format.unwrap();
     assert_eq!(v["sample_rate"], 48_000);
     assert_eq!(v["channels"], 2);
     assert_eq!(v["codec"], "s16le");
@@ -163,7 +138,7 @@ async fn format_first_then_frames() {
 
     let mut last_seq = None;
     for _ in 0..5 {
-        let Some(Message::Binary(b)) = next(&mut ws).await else {
+        let Plain::Bin(b) = ws.recv().await else {
             panic!("expected frame")
         };
         assert_eq!(b.len(), 4 + 960 * 2 * 2);
@@ -174,18 +149,33 @@ async fn format_first_then_frames() {
         last_seq = Some(seq);
     }
     assert!(srv.state.snapshot().devices[0].listening_audio);
-    // ping → pong
-    ws.send(Message::Binary(protocol::encode(&ClientMsg::Ping).into()))
-        .await
-        .unwrap();
+    ws.send(ClientMsg::Ping).await;
     let mut pong = false;
     for _ in 0..20 {
-        if next(&mut ws).await == Some(Message::Binary(vec![0x0A].into())) {
+        if ws.recv().await == Plain::Bin(vec![0x0A]) {
             pong = true;
             break;
         }
     }
     assert!(pong);
+    // ข้อความที่ถูกแก้ → 4002
+    let mut boxed = ws.cipher.seal(&[0x00, 0x09]).unwrap();
+    boxed[0] ^= 1;
+    futures_util::SinkExt::send(
+        &mut ws.raw,
+        tokio_tungstenite::tungstenite::Message::Binary(boxed.into()),
+    )
+    .await
+    .unwrap();
+    let code = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws.raw.next())
+            .await
+            .unwrap();
+        if let Some(Ok(tokio_tungstenite::tungstenite::Message::Close(f))) = msg {
+            break f.map(|f| u16::from(f.code));
+        }
+    };
+    assert_eq!(code, Some(4002));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -199,25 +189,27 @@ async fn capture_runs_only_while_listening() {
     );
     assert!(!srv.hub.is_running());
 
-    let mut a = connect(srv.addr, "/audio", &srv.token).await;
-    assert!(matches!(next(&mut a).await, Some(Message::Text(_))));
-    let mut b = connect(srv.addr, "/audio", &srv.token).await;
-    assert!(matches!(next(&mut b).await, Some(Message::Text(_))));
+    let a = listen(&srv).await;
+    let b = listen(&srv).await;
+    assert!(
+        wait_until(
+            || srv.sine.starts.load(Ordering::SeqCst) == 1,
+            Duration::from_secs(1)
+        )
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         srv.sine.starts.load(Ordering::SeqCst),
         1,
         "ผู้ฟังคนที่สองใช้ capture เดิม"
     );
 
-    a.close(None).await.unwrap();
     drop(a);
     tokio::time::sleep(GRACE * 2).await;
     assert!(srv.hub.is_capturing(), "ยังมีผู้ฟังอีกคน");
-    // จับเวลาก่อนปิด: ผู้ฟังออกจริง (เริ่มนับ grace) หลังจุดนี้เสมอ — ไม่ขึ้นกับว่าเทสต์ poll ช้าแค่ไหนตอนเครื่องโหลดหนัก
     let left = Instant::now();
-    b.close(None).await.unwrap();
     drop(b);
-    // ผู้ฟังคนสุดท้ายออก → ยังทำงานในช่วง grace แล้วหยุด
     assert!(wait_until(|| srv.hub.listener_count() == 0, Duration::from_secs(2)).await);
     assert!(wait_until(|| !srv.hub.is_running(), Duration::from_secs(3)).await);
     assert!(
@@ -228,32 +220,33 @@ async fn capture_runs_only_while_listening() {
     assert_eq!(srv.sine.stops.load(Ordering::SeqCst), 1);
     assert!(!srv.state.snapshot().devices[0].listening_audio);
 
-    // กลับมาฟังใหม่ → เริ่ม capture ใหม่
-    let mut c = connect(srv.addr, "/audio", &srv.token).await;
-    assert!(matches!(next(&mut c).await, Some(Message::Text(_))));
-    assert_eq!(srv.sine.starts.load(Ordering::SeqCst), 2);
+    let _c = listen(&srv).await;
+    assert!(
+        wait_until(
+            || srv.sine.starts.load(Ordering::SeqCst) == 2,
+            Duration::from_secs(1)
+        )
+        .await
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn audio_disabled_gives_4003_and_cuts_open_sockets() {
     let srv = start().await;
-    let mut ws = connect(srv.addr, "/audio", &srv.token).await;
-    assert!(matches!(next(&mut ws).await, Some(Message::Text(_))));
+    let mut ws = listen(&srv).await;
     srv.state.update_settings(|s| s.allow_audio = false);
-    expect_close(&mut ws, 4003).await;
-    // ต่อใหม่ตอนปิดอยู่ → 4003 ทันที
-    let mut ws = connect(srv.addr, "/audio", &srv.token).await;
-    expect_close(&mut ws, 4003).await;
-    // token ผิด → 4001
+    assert_eq!(ws.close_code().await, Some(4003));
+    // ต่อใหม่ตอนปิดอยู่ → 4003 หลังยืนยันตัวตน
+    let mut ws = connect_channel(srv.addr, &srv.phone, Channel::Audio).await;
+    assert_eq!(ws.close_code().await, Some(4003));
     srv.state.update_settings(|s| s.allow_audio = true);
-    let mut ws = connect(srv.addr, "/audio", &"0".repeat(64)).await;
-    expect_close(&mut ws, 4001).await;
+    // device ไม่รู้จัก → 4001
+    let mut raw = connect_raw(srv.addr, "/audio?d=00000000").await.unwrap();
+    assert_eq!(close_code(&mut raw).await, Some(4001));
     // ลบอุปกรณ์ระหว่างฟัง → 4001
-    let mut ws = connect(srv.addr, "/audio", &srv.token).await;
-    assert!(matches!(next(&mut ws).await, Some(Message::Text(_))));
-    let id = srv.state.snapshot().devices[0].id.clone();
-    srv.state.remove_device(&id);
-    expect_close(&mut ws, 4001).await;
+    let mut ws = listen(&srv).await;
+    srv.state.remove_device(&srv.phone.device_id);
+    assert_eq!(ws.close_code().await, Some(4001));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -261,12 +254,9 @@ async fn listener_limit() {
     let srv = start().await;
     let mut conns = Vec::new();
     for _ in 0..4 {
-        let mut ws = connect(srv.addr, "/audio", &srv.token).await;
-        assert!(matches!(next(&mut ws).await, Some(Message::Text(_))));
-        conns.push(ws);
+        conns.push(listen(&srv).await);
     }
-    let res =
-        tokio_tungstenite::connect_async(format!("ws://{}/audio?t={}", srv.addr, srv.token)).await;
+    let res = connect_raw(srv.addr, &format!("/audio?d={}", srv.phone.device_id)).await;
     assert!(res.is_err(), "เครื่องที่ 5 ต้องถูกปฏิเสธ");
 }
 
@@ -310,42 +300,31 @@ fn private_bytes() -> Option<usize> {
 async fn stalled_listener_does_not_grow_memory_or_block_input() {
     let srv = start().await;
     // ผู้ฟังที่ไม่อ่านข้อมูลเลย
-    let mut stalled = connect(srv.addr, "/audio", &srv.token).await;
-    assert!(matches!(next(&mut stalled).await, Some(Message::Text(_))));
+    let stalled = listen(&srv).await;
     let mem_before = private_bytes();
 
     // ระหว่างนั้นมือถืออีกเครื่องใช้เมาส์ผ่าน /ws และฟังเสียงตามปกติ
-    let mut input = connect(srv.addr, "/ws", &srv.token).await;
-    assert!(matches!(next(&mut input).await, Some(Message::Text(_)))); // hello
-    let mut listener = connect(srv.addr, "/audio", &srv.token).await;
-    assert!(matches!(next(&mut listener).await, Some(Message::Text(_))));
+    let mut input = connect(srv.addr, &srv.phone).await;
+    let mut listener = listen(&srv).await;
 
     let started = Instant::now();
     let mut worst_pong = Duration::ZERO;
     let mut frames = 0;
     while started.elapsed() < Duration::from_millis(2500) {
-        input
-            .send(Message::Binary(
-                protocol::encode(&ClientMsg::Move { dx: 1, dy: 0 }).into(),
-            ))
-            .await
-            .unwrap();
-        let t = Instant::now();
-        input
-            .send(Message::Binary(protocol::encode(&ClientMsg::Ping).into()))
-            .await
-            .unwrap();
-        assert_eq!(
-            next(&mut input).await,
-            Some(Message::Binary(vec![0x0A].into()))
-        );
-        worst_pong = worst_pong.max(t.elapsed());
-        // ผู้ฟังปกติยังได้ frame
+        input.send(ClientMsg::Move { dx: 1, dy: 0 }).await;
+        worst_pong = worst_pong.max(input.ping_pong().await);
+        // ผู้ฟังปกติยังได้ frame (ถอดรหัสทุกอัน — counter ต้องต่อเนื่อง)
         while let Ok(Some(Ok(m))) =
-            tokio::time::timeout(Duration::from_millis(1), listener.next()).await
+            tokio::time::timeout(Duration::from_millis(1), listener.raw.next()).await
         {
-            if matches!(m, Message::Binary(_)) {
-                frames += 1;
+            if let tokio_tungstenite::tungstenite::Message::Binary(b) = m {
+                let p = listener
+                    .cipher
+                    .open(&b)
+                    .expect("frame must decrypt in order");
+                if p[0] == 0x00 {
+                    frames += 1;
+                }
             }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -360,7 +339,6 @@ async fn stalled_listener_does_not_grow_memory_or_block_input() {
         let grown = b.saturating_sub(a);
         assert!(grown < 16 << 20, "RAM โต {} KB", grown / 1024);
     }
-    // ผู้ฟังที่ค้างกลับมาอ่านได้ (หรือถูกตัดไปแล้ว) — ไม่ทำให้อะไรค้าง
     drop(stalled);
     drop(listener);
     assert!(wait_until(|| srv.hub.listener_count() == 0, Duration::from_secs(5)).await);
@@ -369,11 +347,9 @@ async fn stalled_listener_does_not_grow_memory_or_block_input() {
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_closes_with_1001() {
     let srv = start().await;
-    let mut a = connect(srv.addr, "/audio", &srv.token).await;
-    assert!(matches!(next(&mut a).await, Some(Message::Text(_))));
-    let mut w = connect(srv.addr, "/ws", &srv.token).await;
-    assert!(matches!(next(&mut w).await, Some(Message::Text(_))));
+    let mut a = listen(&srv).await;
+    let mut w = connect(srv.addr, &srv.phone).await;
     srv.state.begin_shutdown();
-    expect_close(&mut a, 1001).await;
-    expect_close(&mut w, 1001).await;
+    assert_eq!(a.close_code().await, Some(1001));
+    assert_eq!(w.close_code().await, Some(1001));
 }

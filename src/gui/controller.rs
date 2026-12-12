@@ -27,6 +27,7 @@ pub trait Controller: Send + Sync {
     fn dismiss_notice(&self);
     fn restart_elevated(&self);
     fn quit(&self);
+    fn action(&self, a: crate::control::LocalAction);
 }
 
 struct Shared {
@@ -146,5 +147,9 @@ impl Controller for HttpController {
 
     fn quit(&self) {
         self.fire("quit", |c| c.quit());
+    }
+
+    fn action(&self, a: crate::control::LocalAction) {
+        self.fire("action", move |c| c.action(a));
     }
 }

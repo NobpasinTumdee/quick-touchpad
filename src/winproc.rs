@@ -223,3 +223,130 @@ pub fn allow_any_foreground() {
         );
     }
 }
+
+/// S24: เจ้าของพอร์ต `127.0.0.1:<port>` / `0.0.0.0:<port>` (ที่ listen อยู่) คือ exe เดียวกับเราไหม
+/// — ใช้ก่อนเชื่อคำตอบของ `/local/show` (โปรแกรมอื่นแย่งพอร์ตแล้วตอบ header เดียวกันได้)
+#[cfg(windows)]
+pub fn port_owner_is_self(port: u16) -> bool {
+    use crate::win::OwnedHandle;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+
+    // ตาราง listener ทั้งหมด (ขนาดเปลี่ยนได้ระหว่างเรียก → ลองซ้ำ)
+    let mut buf: Vec<u32> = Vec::new();
+    let mut size: u32 = 0;
+    let mut ok = false;
+    for _ in 0..4 {
+        // SAFETY: buffer ขนาด `size` ไบต์ (u32 align ตรงกับโครงสร้าง)
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                if buf.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buf.as_mut_ptr().cast()
+                },
+                &mut size,
+                0,
+                u32::from(AF_INET),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if rc == 0 && !buf.is_empty() {
+            ok = true;
+            break;
+        }
+        if size == 0 || size > 16 << 20 {
+            return false;
+        }
+        buf = vec![0u32; (size as usize).div_ceil(4) + 16];
+        size = (buf.len() * 4) as u32;
+    }
+    if !ok {
+        return false;
+    }
+    let count = buf[0] as usize;
+    let row_words = std::mem::size_of::<MIB_TCPROW_OWNER_PID>() / 4;
+    if buf.len() < 1 + count.saturating_mul(row_words) {
+        return false;
+    }
+    let want_port = u32::from(port.to_be());
+    let mut pids: Vec<u32> = buf[1..1 + count * row_words]
+        .chunks_exact(row_words)
+        .filter(|r| r[2] == want_port) // dwLocalPort (network order ใน 16 บิตล่าง)
+        .map(|r| r[5])
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    let Ok(me) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return false;
+    };
+    let me = me.to_string_lossy().to_lowercase();
+    // ทุก listener ของพอร์ตนี้ต้องเป็น exe เดียวกับเรา
+    !pids.is_empty()
+        && pids.iter().all(|&pid| {
+            // SAFETY: เปิดแบบ query อย่างเดียว; ปิด handle ผ่าน OwnedHandle
+            let Some(h) =
+                OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+            else {
+                return false;
+            };
+            let mut name = [0u16; 1024];
+            let mut len = name.len() as u32;
+            // SAFETY: buffer ขนาด len
+            if unsafe {
+                QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len)
+            } == 0
+            {
+                return false;
+            }
+            let path = String::from_utf16_lossy(&name[..len as usize]);
+            std::fs::canonicalize(&path).is_ok_and(|p| p.to_string_lossy().to_lowercase() == me)
+        })
+}
+
+#[cfg(not(windows))]
+pub fn port_owner_is_self(_port: u16) -> bool {
+    true
+}
+
+/// S25: เปิด exe ของตัวเองค้างไว้โดยไม่แชร์ write/delete ตลอดอายุโปรเซส → rename/แทนที่ไฟล์ไม่ได้
+/// (กันโปรแกรมสิทธิ์ user สลับ exe ใน Downloads ก่อนโปรเซส elevated เปิดหน้าต่าง/ตัวเองใหม่จาก path เดิม)
+pub fn lock_own_exe() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        if let Ok(exe) = std::env::current_exe() {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&exe)
+            {
+                // ตั้งใจไม่ปิด — ถือไว้จนโปรเซสจบ
+                Ok(f) => std::mem::forget(f),
+                Err(e) => eprintln!("[main] cannot lock own exe: {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn port_owner_detection() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(super::port_owner_is_self(port), "listener ของเราเอง");
+        drop(l);
+        assert!(!super::port_owner_is_self(port), "ไม่มีใคร listen");
+        // 135 = RPC endpoint mapper (svchost) — มีทุกเครื่อง Windows
+        assert!(!super::port_owner_is_self(135), "โปรเซสอื่น");
+    }
+}

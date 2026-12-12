@@ -1,21 +1,22 @@
-//! Integration test: เปิด server จริงบน port ว่าง + mock backend ที่บันทึก event
+//! Integration test: เปิด server จริงบน port ว่าง + mock backend ที่บันทึก event (protocol v3)
 //!
-//! ครอบคลุม: จับคู่ผ่าน HTTP → WS → move/click/scroll/button/ping,
-//! token ผิด → 4001, ลบอุปกรณ์ระหว่างเชื่อมต่อ → 4001, หลุดขณะกดปุ่มค้าง → ปล่อยปุ่ม,
-//! คีย์บอร์ด (ลำดับเมาส์/ข้อความ, ปล่อยปุ่มคีย์บอร์ดที่ค้าง, เมาส์ยังใช้ได้ตอนคิวมีข้อความยาว)
+//! ครอบคลุม: ด่าน Host/Origin/local source, header ความปลอดภัย, จับคู่ (QR/PIN, ผิด/ล็อก/หมดอายุ/ปิดรับ),
+//! challenge (MAC ผิด / device ไม่รู้จัก / v0.3 → 4001, ไม่ตอบ → ปิด), ข้อความถูกแก้/ส่งซ้ำ/ข้าม → 4002,
+//! ลบอุปกรณ์ → 4001, หลุดขณะกดค้าง → ปล่อย, คีย์บอร์ด (ลำดับ/ปิดใช้), หยุดรับคำสั่งชั่วคราว, ขีดจำกัด
 
-use futures_util::{SinkExt, StreamExt};
+mod common;
+
+use common::*;
+use futures_util::SinkExt;
+use quick_touchpad::crypto::{self, Channel};
 use quick_touchpad::input::{InputBackend, MouseButton};
-use quick_touchpad::protocol::{self, ClientMsg};
-use quick_touchpad::server::{self, ServerCtx};
+use quick_touchpad::protocol::ClientMsg;
+use quick_touchpad::server::ServerCtx;
 use quick_touchpad::state::AppState;
-use quick_touchpad::store::{Data, Loaded};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Ev {
@@ -86,176 +87,181 @@ struct Server {
 }
 
 async fn start() -> Server {
-    let state = AppState::new(
-        Loaded {
-            data: Data::default(),
-            backup: None,
-        },
-        None,
-        "TEST-PC".into(),
-    );
+    let state = new_state();
     let mock = Arc::new(Mock::default());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let ctx = ServerCtx::new(Arc::clone(&state), mock.clone());
-    tokio::spawn(server::serve(listener, ctx));
+    let addr = serve(&state, mock.clone()).await;
     Server { addr, state, mock }
 }
 
-/// HTTP/1.1 แบบง่าย (ไม่ต้องพึ่ง client library) → (status, body)
-async fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+async fn paired() -> (Server, Phone) {
+    let srv = start().await;
+    let phone = pair(srv.addr, &srv.state).await;
+    (srv, phone)
+}
+
+#[tokio::test]
+async fn info_endpoint_and_security_headers() {
+    let srv = start().await;
+    let (status, body) = http(srv.addr, "GET", "/api/info", "").await;
+    assert_eq!(status, 200);
+    let v = json(&body);
+    assert_eq!(v["name"], "TEST-PC");
+    assert_eq!(v["protocol"], 3);
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        srv.addr
     );
-    s.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf).to_string();
-    let status = text[9..12].parse().unwrap();
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
-    (status, body)
-}
-
-async fn pair(srv: &Server) -> (String, String) {
-    let pin = srv.state.snapshot().pin;
-    let (status, body) = http(
-        srv.addr,
-        "POST",
-        "/api/pair",
-        &format!(r#"{{"pin":"{pin}"}}"#),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["pc_name"], "TEST-PC");
-    (
-        v["token"].as_str().unwrap().to_string(),
-        v["device_id"].as_str().unwrap().to_string(),
-    )
-}
-
-type Ws =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn connect(addr: SocketAddr, token: &str) -> Ws {
-    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?t={token}"))
-        .await
-        .unwrap();
-    ws
-}
-
-async fn next(ws: &mut Ws) -> Option<Message> {
-    tokio::time::timeout(Duration::from_secs(3), ws.next())
-        .await
-        .expect("timeout waiting for message")
-        .and_then(Result::ok)
-}
-
-async fn expect_hello(ws: &mut Ws) {
-    let Some(Message::Text(t)) = next(ws).await else {
-        panic!("expected hello")
-    };
-    let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
-    assert_eq!(v["type"], "hello");
-    assert_eq!(v["protocol"], 2);
-    assert_eq!(v["pc_name"], "TEST-PC");
-}
-
-async fn send(ws: &mut Ws, msg: ClientMsg) {
-    ws.send(Message::Binary(protocol::encode(&msg).into()))
-        .await
-        .unwrap();
-}
-
-async fn expect_close_4001(ws: &mut Ws) {
-    loop {
-        match next(ws).await {
-            Some(Message::Close(Some(frame))) => {
-                assert_eq!(frame.code, CloseCode::from(4001));
-                assert_eq!(frame.reason.as_str(), "unpaired");
-                return;
-            }
-            Some(Message::Close(None)) | None => panic!("closed without 4001"),
-            Some(_) => continue,
-        }
+    let (status, all, body) = http_raw(srv.addr, &req).await;
+    assert_eq!(status, 200);
+    let lower = all.to_ascii_lowercase();
+    assert!(
+        lower.contains("content-security-policy: default-src 'self'"),
+        "{all}"
+    );
+    assert!(lower.contains("frame-ancestors 'none'"));
+    assert!(lower.contains("x-content-type-options: nosniff"));
+    assert!(lower.contains("referrer-policy: no-referrer"));
+    assert!(!lower.contains("access-control-allow-origin"));
+    // ลำดับ script: nacl → qt-crypto → kbd-core → audio → app
+    let order: Vec<usize> = [
+        "/vendor/nacl-fast.js",
+        "/qt-crypto.js",
+        "/kbd-core.js",
+        "/audio.js",
+        "/app.js",
+    ]
+    .iter()
+    .map(|s| body.find(s).unwrap_or_else(|| panic!("{s} missing")))
+    .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    for path in [
+        "/vendor/nacl-fast.js",
+        "/qt-crypto.js",
+        "/app.js",
+        "/audio.js",
+        "/kbd-core.js",
+    ] {
+        assert_eq!(http(srv.addr, "GET", path, "").await.0, 200, "{path}");
     }
 }
 
 #[tokio::test]
-async fn info_endpoint() {
+async fn host_allowlist_blocks_dns_rebinding() {
     let srv = start().await;
-    let (status, body) = http(srv.addr, "GET", "/api/info", "").await;
-    assert_eq!(status, 200);
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["name"], "TEST-PC");
-    assert_eq!(v["protocol"], 2);
-    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
-    let (status, _) = http(srv.addr, "GET", "/", "").await;
-    assert_eq!(status, 200);
+    let port = srv.addr.port();
+    for (host, want) in [
+        (format!("127.0.0.1:{port}"), 200),
+        (format!("localhost:{port}"), 200),
+        (format!("test-pc.local:{port}"), 200),
+        (format!("evil.example:{port}"), 403),
+        ("127.0.0.1:1".to_string(), 403),
+        ("127.0.0.1".to_string(), 403),
+    ] {
+        let req = format!("GET /api/info HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        assert_eq!(http_raw(srv.addr, &req).await.0, want, "{host}");
+    }
+    // ไม่มี Host เลย
+    let req = "GET /api/info HTTP/1.0\r\n\r\n";
+    assert_eq!(http_raw(srv.addr, req).await.0, 403);
 }
 
 #[tokio::test]
-async fn pair_connect_and_control() {
+async fn origin_required_for_post_and_websocket() {
     let srv = start().await;
-    let old_pin = srv.state.snapshot().pin;
-    let (token, device_id) = pair(&srv).await;
-    assert_ne!(srv.state.snapshot().pin, old_pin, "PIN ต้องเปลี่ยนหลังจับคู่");
-    assert_eq!(srv.state.snapshot().devices[0].name, "iPhone");
+    let a = srv.addr;
+    let body = r#"{"cpk":"AAAA"}"#;
+    for origin in ["", "Origin: http://evil.example\r\n", "Origin: null\r\n"] {
+        let req = format!(
+            "POST /api/pair/start HTTP/1.1\r\nHost: {a}\r\n{origin}Content-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(http_raw(a, &req).await.0, 403, "{origin:?}");
+    }
+    // WebSocket ไม่มี Origin / Origin อื่น → 403 ก่อน upgrade
+    let res = tokio_tungstenite::connect_async(format!("ws://{a}/ws?d=x")).await;
+    assert!(res.is_err());
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{a}/audio?d=x").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("origin", "http://evil.example".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(req).await.is_err());
+}
 
-    let mut ws = connect(srv.addr, &token).await;
-    expect_hello(&mut ws).await;
+#[tokio::test]
+async fn local_sources_rejected_without_allow_local() {
+    let state = new_state();
+    let addr = serve_ctx(ServerCtx::new(
+        Arc::clone(&state),
+        Arc::new(Mock::default()),
+    ))
+    .await;
+    assert_eq!(
+        http(addr, "GET", "/api/info", "").await.0,
+        200,
+        "หน้าเว็บ/info ยังเปิดได้"
+    );
+    let (status, _) = http(addr, "POST", "/api/pair/start", r#"{"cpk":"x"}"#).await;
+    assert_eq!(status, 403);
+    assert!(connect_raw(addr, "/ws?d=x").await.is_err());
+    assert!(connect_raw(addr, "/audio?d=x").await.is_err());
+}
+
+#[tokio::test]
+async fn pair_with_qr_and_pin_then_control() {
+    let srv = start().await;
+    let before = srv.state.snapshot();
+    let phone = pair(srv.addr, &srv.state).await;
+    let after = srv.state.snapshot();
+    assert_ne!(after.pin, before.pin, "PIN ต้องเปลี่ยนหลังจับคู่");
+    assert_ne!(after.qr_secret, before.qr_secret, "QR secret ต้องเปลี่ยนด้วย");
+    assert_eq!(after.devices[0].name, "iPhone");
+    // QR เดิมใช้ซ้ำไม่ได้
+    let old = crypto::b64_fixed::<16>(&before.qr_secret).unwrap();
+    assert_eq!(
+        try_pair(srv.addr, Secret::Qr(&old))
+            .await
+            .err()
+            .map(|e| e.0),
+        Some(401)
+    );
+    // PIN
+    let pin = srv.state.snapshot().pin;
+    let phone2 = try_pair(srv.addr, Secret::Pin(&pin)).await.unwrap();
+    assert_ne!(phone2.device_id, phone.device_id);
+
+    let mut ws = connect(srv.addr, &phone).await;
     assert!(
         srv.state
             .snapshot()
             .devices
             .iter()
-            .any(|d| d.id == device_id && d.online)
+            .any(|d| d.id == phone.device_id && d.online)
     );
-
-    send(&mut ws, ClientMsg::Move { dx: 5, dy: -3 }).await;
-    send(
-        &mut ws,
-        ClientMsg::Click {
-            button: MouseButton::Left,
-        },
-    )
+    ws.send(ClientMsg::Move { dx: 5, dy: -3 }).await;
+    ws.send(ClientMsg::Click {
+        button: MouseButton::Left,
+    })
     .await;
-    send(&mut ws, ClientMsg::Scroll { dx: 0, dy: -120 }).await;
-    send(
-        &mut ws,
-        ClientMsg::Button {
-            button: MouseButton::Right,
-            down: true,
-        },
-    )
+    ws.send(ClientMsg::Scroll { dx: 0, dy: -120 }).await;
+    ws.send(ClientMsg::Button {
+        button: MouseButton::Right,
+        down: true,
+    })
     .await;
-    send(
-        &mut ws,
-        ClientMsg::Button {
-            button: MouseButton::Right,
-            down: false,
-        },
-    )
+    ws.send(ClientMsg::Button {
+        button: MouseButton::Right,
+        down: false,
+    })
     .await;
-    // ข้อความที่ไม่รู้จัก / สั้นเกิน ต้องถูก ignore โดยไม่ตัดการเชื่อมต่อ
-    ws.send(Message::Binary(vec![0x7F, 1, 2].into()))
-        .await
-        .unwrap();
-    ws.send(Message::Binary(vec![0x01].into())).await.unwrap();
-    ws.send(Message::Text("hi".into())).await.unwrap();
-    send(&mut ws, ClientMsg::Move { dx: 30000, dy: 0 }).await; // clamp
-    send(&mut ws, ClientMsg::Ping).await;
-    assert_eq!(
-        next(&mut ws).await,
-        Some(Message::Binary(vec![0x0A].into()))
-    );
-
+    // ข้อความที่ไม่รู้จัก / สั้นเกิน / JSON ต้องถูก ignore โดยไม่ตัดการเชื่อมต่อ
+    ws.send_bytes(&[0x7F, 1, 2]).await;
+    ws.send_bytes(&[0x01]).await;
+    ws.send_plain(b"\x01{}").await;
+    ws.send_plain(b"\x09junk").await;
+    ws.send(ClientMsg::Move { dx: 30000, dy: 0 }).await; // clamp
+    ws.ping_pong().await;
     let ev = srv.mock.wait_for(6).await;
     assert_eq!(
         ev,
@@ -268,68 +274,152 @@ async fn pair_connect_and_control() {
             Ev::Move(2000, 0),
         ]
     );
-    ws.close(None).await.unwrap();
+    ws.raw.close(None).await.unwrap();
 }
 
 #[tokio::test]
-async fn wrong_token_gets_4001() {
+async fn pairing_closed_while_window_closed() {
     let srv = start().await;
-    let mut ws = connect(srv.addr, &"0".repeat(64)).await;
-    expect_close_4001(&mut ws).await;
-    let mut ws = connect(srv.addr, "").await;
-    expect_close_4001(&mut ws).await;
+    srv.state.set_window_open(false);
+    let qr = crypto::b64_fixed::<16>(&srv.state.snapshot().qr_secret).unwrap();
+    let (status, body) = try_pair(srv.addr, Secret::Qr(&qr)).await.err().unwrap();
+    assert_eq!(
+        (status, body.as_str()),
+        (423, r#"{"error":"pairing_closed"}"#)
+    );
+    srv.state.set_window_open(true);
+    try_pair(srv.addr, Secret::Qr(&qr)).await.unwrap();
+}
+
+#[tokio::test]
+async fn bad_auth_gets_4001() {
+    let (srv, phone) = paired().await;
+    // MAC ผิด (กุญแจผิด)
+    let mut raw = connect_raw(srv.addr, &format!("/ws?d={}", phone.device_id))
+        .await
+        .unwrap();
+    let sn = read_challenge(&mut raw).await;
+    raw.send(auth_msg(&[9; 32], Channel::Ws, &sn, &[1; 16]))
+        .await
+        .unwrap();
+    assert_eq!(close_code(&mut raw).await, Some(4001));
+    // MAC ของ channel อื่น (audio) ใช้กับ /ws ไม่ได้
+    let mut raw = connect_raw(srv.addr, &format!("/ws?d={}", phone.device_id))
+        .await
+        .unwrap();
+    let sn = read_challenge(&mut raw).await;
+    raw.send(auth_msg(&phone.key, Channel::Audio, &sn, &[1; 16]))
+        .await
+        .unwrap();
+    assert_eq!(close_code(&mut raw).await, Some(4001));
+    // device ไม่รู้จัก → 4001 ทันที (ไม่มี challenge)
+    let mut raw = connect_raw(srv.addr, "/ws?d=deadbeef").await.unwrap();
+    assert_eq!(close_code(&mut raw).await, Some(4001));
+    // มือถือ v0.3 (`?t=<token>`) → 4001 → จับคู่ใหม่
+    let mut raw = connect_raw(srv.addr, &format!("/ws?t={}", "ab".repeat(32)))
+        .await
+        .unwrap();
+    assert_eq!(close_code(&mut raw).await, Some(4001));
+    // คำตอบรูปแบบผิด → ปิดเฉยๆ (ไม่ใช่ 4001 — ไม่ทำให้มือถือลบการจับคู่)
+    let mut raw = connect_raw(srv.addr, &format!("/ws?d={}", phone.device_id))
+        .await
+        .unwrap();
+    read_challenge(&mut raw).await;
+    raw.send(Message::Text("{\"type\":\"auth\"}".into()))
+        .await
+        .unwrap();
+    assert_ne!(close_code(&mut raw).await, Some(4001));
+    // ยังใช้งานได้ปกติ
+    connect(srv.addr, &phone).await.ping_pong().await;
+}
+
+#[tokio::test]
+async fn silent_client_is_dropped_after_auth_timeout() {
+    let (srv, phone) = paired().await;
+    let mut raw = connect_raw(srv.addr, &format!("/ws?d={}", phone.device_id))
+        .await
+        .unwrap();
+    read_challenge(&mut raw).await;
+    let started = std::time::Instant::now();
+    assert_ne!(close_code(&mut raw).await, Some(4001));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(4) && took < Duration::from_secs(7),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn tampered_replayed_or_skipped_messages_get_4002() {
+    let (srv, phone) = paired().await;
+    // แก้ 1 ไบต์
+    let mut ws = connect(srv.addr, &phone).await;
+    let mut boxed = ws.cipher.seal(&[0x00, 0x09]).unwrap();
+    let last = boxed.len() - 1;
+    boxed[last] ^= 1;
+    ws.raw.send(Message::Binary(boxed.into())).await.unwrap();
+    assert_eq!(ws.close_code().await, Some(4002));
+    // ส่งซ้ำ (replay)
+    let mut ws = connect(srv.addr, &phone).await;
+    let boxed = ws.cipher.seal(&[0x00, 0x09]).unwrap();
+    ws.raw
+        .send(Message::Binary(boxed.clone().into()))
+        .await
+        .unwrap();
+    ws.raw.send(Message::Binary(boxed.into())).await.unwrap();
+    assert_eq!(ws.recv().await, Plain::Bin(vec![0x0A]));
+    assert_eq!(ws.close_code().await, Some(4002));
+    // ข้าม counter (ข้อความหนึ่งหาย/ถูกลบ)
+    let mut ws = connect(srv.addr, &phone).await;
+    let _lost = ws.cipher.seal(&[0x00, 0x09]).unwrap();
+    let boxed = ws.cipher.seal(&[0x00, 0x09]).unwrap();
+    ws.raw.send(Message::Binary(boxed.into())).await.unwrap();
+    assert_eq!(ws.close_code().await, Some(4002));
+    // text frame หลังยืนยันตัวตน
+    let mut ws = connect(srv.addr, &phone).await;
+    ws.raw.send(Message::Text("hi".into())).await.unwrap();
+    assert_eq!(ws.close_code().await, Some(4002));
+    assert!(srv.mock.events().is_empty(), "ข้อความที่ถูกแก้ต้องไม่ถึง backend");
 }
 
 #[tokio::test]
 async fn removing_device_closes_with_4001() {
-    let srv = start().await;
-    let (token, device_id) = pair(&srv).await;
-    let mut ws = connect(srv.addr, &token).await;
-    expect_hello(&mut ws).await;
-
+    let (srv, phone) = paired().await;
+    let mut ws = connect(srv.addr, &phone).await;
     let started = std::time::Instant::now();
-    srv.state.remove_device(&device_id);
-    expect_close_4001(&mut ws).await;
+    srv.state.remove_device(&phone.device_id);
+    // ข้อความยืนยันแบบเข้ารหัสมาก่อน close 4001 (close code ปลอมได้)
+    assert_eq!(
+        ws.recv().await,
+        Plain::Json(serde_json::json!({"type":"unpaired"}))
+    );
+    assert_eq!(ws.close_code().await, Some(4001));
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "ต้องปิดภายใน 1 วินาที"
     );
-
-    // token เดิมใช้ไม่ได้อีก
-    let mut ws = connect(srv.addr, &token).await;
-    expect_close_4001(&mut ws).await;
+    let mut raw = connect_raw(srv.addr, &format!("/ws?d={}", phone.device_id))
+        .await
+        .unwrap();
+    assert_eq!(close_code(&mut raw).await, Some(4001));
 }
 
 #[tokio::test]
 async fn disconnect_releases_held_buttons() {
-    let srv = start().await;
-    let (token, _) = pair(&srv).await;
-    let mut ws = connect(srv.addr, &token).await;
-    expect_hello(&mut ws).await;
-    send(
-        &mut ws,
-        ClientMsg::Button {
-            button: MouseButton::Left,
-            down: true,
-        },
-    )
+    let (srv, phone) = paired().await;
+    let mut ws = connect(srv.addr, &phone).await;
+    ws.send(ClientMsg::Button {
+        button: MouseButton::Left,
+        down: true,
+    })
     .await;
-    send(
-        &mut ws,
-        ClientMsg::Button {
-            button: MouseButton::Middle,
-            down: true,
-        },
-    )
+    ws.send(ClientMsg::Button {
+        button: MouseButton::Middle,
+        down: true,
+    })
     .await;
-    send(&mut ws, ClientMsg::Ping).await;
-    assert_eq!(
-        next(&mut ws).await,
-        Some(Message::Binary(vec![0x0A].into()))
-    );
-    // ตัดการเชื่อมต่อแบบไม่บอกลา (drop TCP)
-    drop(ws);
-
+    ws.ping_pong().await;
+    drop(ws); // ตัดการเชื่อมต่อแบบไม่บอกลา
     let ev = srv.mock.wait_for(4).await;
     assert_eq!(
         ev[..2],
@@ -347,7 +437,6 @@ async fn disconnect_releases_held_buttons() {
             Ev::Button(MouseButton::Middle, false)
         ]
     );
-    // และอุปกรณ์กลับเป็นออฟไลน์
     for _ in 0..100 {
         if !srv.state.snapshot().devices[0].online {
             return;
@@ -358,36 +447,61 @@ async fn disconnect_releases_held_buttons() {
 }
 
 #[tokio::test]
-async fn pair_errors() {
+async fn pair_errors_and_lockout() {
     let srv = start().await;
-    let (status, body) = http(srv.addr, "POST", "/api/pair", "not json").await;
+    let a = srv.addr;
+    let (status, body) = http(a, "POST", "/api/pair/start", "not json").await;
     assert_eq!((status, body.as_str()), (400, r#"{"error":"bad_request"}"#));
-    let (status, _) = http(srv.addr, "POST", "/api/pair", r#"{"pin":"12"}"#).await;
-    assert_eq!(status, 400);
-    let big = format!(r#"{{"pin":"{}"}}"#, "1".repeat(2000));
-    let (status, _) = http(srv.addr, "POST", "/api/pair", &big).await;
-    assert_eq!(status, 413, "body เกิน 1 KB");
+    assert_eq!(
+        http(a, "POST", "/api/pair/start", r#"{"cpk":"AAAA"}"#)
+            .await
+            .0,
+        400
+    );
+    // จุด low-order → 400 (ไม่นับเป็นครั้งที่ผิด)
+    let zero = crypto::b64(&[0u8; 32]);
+    assert_eq!(
+        http(
+            a,
+            "POST",
+            "/api/pair/start",
+            &format!(r#"{{"cpk":"{zero}"}}"#)
+        )
+        .await
+        .0,
+        400
+    );
+    let big = format!(r#"{{"cpk":"{}"}}"#, "A".repeat(2000));
+    assert_eq!(
+        http(a, "POST", "/api/pair/start", &big).await.0,
+        413,
+        "body เกิน 1 KB"
+    );
+    // pair_id ไม่รู้จัก → 410 (ไม่นับ)
+    let proof = crypto::b64(&[0u8; 64]);
+    let body = format!(r#"{{"pair_id":"nope","mode":"pin","proof_c":"{proof}"}}"#);
+    assert_eq!(http(a, "POST", "/api/pair/finish", &body).await.0, 410);
+    let bad_mode = format!(r#"{{"pair_id":"nope","mode":"x","proof_c":"{proof}"}}"#);
+    assert_eq!(http(a, "POST", "/api/pair/finish", &bad_mode).await.0, 400);
 
     let pin = srv.state.snapshot().pin;
     let wrong = if pin == "0000" { "0001" } else { "0000" };
-    let body = format!(r#"{{"pin":"{wrong}"}}"#);
     let started = std::time::Instant::now();
-    let (status, resp) = http(srv.addr, "POST", "/api/pair", &body).await;
+    let (status, resp) = try_pair(a, Secret::Pin(wrong)).await.err().unwrap();
     assert!(
         started.elapsed() >= Duration::from_millis(750),
-        "ต้องหน่วงเวลาเมื่อ PIN ผิด"
+        "ต้องหน่วงเวลาเมื่อผิด"
     );
     assert_eq!(status, 401);
-    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
-    assert_eq!(v["error"], "wrong_pin");
+    let v = json(&resp);
+    assert_eq!(v["error"], "wrong_secret");
     assert_eq!(v["attempts_left"], 4);
-
     // ผิดอีก 4 ครั้ง (ยิงพร้อมกัน) → ล็อก
     let mut tasks = Vec::new();
     for _ in 0..4 {
-        let (addr, body) = (srv.addr, body.clone());
+        let w = wrong.to_string();
         tasks.push(tokio::spawn(async move {
-            http(addr, "POST", "/api/pair", &body).await.0
+            try_pair(a, Secret::Pin(&w)).await.err().unwrap().0
         }));
     }
     let mut codes = Vec::new();
@@ -396,68 +510,82 @@ async fn pair_errors() {
     }
     codes.sort();
     assert_eq!(codes, [401, 401, 401, 423]);
-    // ล็อกแล้ว PIN ถูกก็ไม่ผ่าน
-    let (status, resp) = http(
-        srv.addr,
-        "POST",
-        "/api/pair",
-        &format!(r#"{{"pin":"{pin}"}}"#),
-    )
-    .await;
+    // ล็อกแล้ว PIN ถูกก็ไม่ผ่าน (ตั้งแต่ขั้น start)
+    let (status, resp) = try_pair(a, Secret::Pin(&pin)).await.err().unwrap();
     assert_eq!((status, resp.as_str()), (423, r#"{"error":"locked"}"#));
-    // สร้าง PIN ใหม่ → ปลดล็อก
     srv.state.regenerate_pin();
-    pair(&srv).await;
+    pair(a, &srv.state).await;
 }
 
 #[tokio::test]
 async fn connection_limit() {
-    let srv = start().await;
-    let (token, _) = pair(&srv).await;
+    let (srv, phone) = paired().await;
     let mut conns = Vec::new();
     for _ in 0..8 {
-        let mut ws = connect(srv.addr, &token).await;
-        expect_hello(&mut ws).await;
-        conns.push(ws);
+        conns.push(connect(srv.addr, &phone).await);
     }
-    let res = tokio_tungstenite::connect_async(format!("ws://{}/ws?t={token}", srv.addr)).await;
-    assert!(res.is_err(), "connection ที่ 9 ต้องถูกปฏิเสธ");
+    assert!(
+        connect_raw(srv.addr, &format!("/ws?d={}", phone.device_id))
+            .await
+            .is_err()
+    );
     drop(conns);
 }
 
-async fn ping_pong(ws: &mut Ws) -> Duration {
-    let t = std::time::Instant::now();
-    send(ws, ClientMsg::Ping).await;
-    loop {
-        if next(ws).await == Some(Message::Binary(vec![0x0A].into())) {
-            return t.elapsed();
-        }
-    }
+#[tokio::test]
+async fn unauthenticated_connections_are_budgeted() {
+    let (srv, phone) = paired().await;
+    // ค้างที่ขั้น challenge 2 อัน (ต่อ IP สูงสุด 2) → อันที่ 3 ถูกปฏิเสธก่อน upgrade
+    let mut a = connect_raw(srv.addr, &format!("/ws?d={}", phone.device_id))
+        .await
+        .unwrap();
+    let mut b = connect_raw(srv.addr, &format!("/ws?d={}", phone.device_id))
+        .await
+        .unwrap();
+    read_challenge(&mut a).await;
+    read_challenge(&mut b).await;
+    assert!(
+        connect_raw(srv.addr, &format!("/audio?d={}", phone.device_id))
+            .await
+            .is_err()
+    );
+    // ยืนยันเสร็จ → คืนงบ
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    connect(srv.addr, &phone).await.ping_pong().await;
+    drop(b);
+}
+
+#[tokio::test]
+async fn slow_headers_are_dropped() {
+    let srv = start().await;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(srv.addr).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x").await.unwrap();
+    let started = std::time::Instant::now();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), s.read_to_end(&mut buf)).await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(13), "header ช้าต้องถูกตัด: {took:?}");
 }
 
 #[tokio::test]
 async fn keyboard_and_mouse_keep_order() {
-    let srv = start().await;
-    let (token, _) = pair(&srv).await;
-    let mut ws = connect(srv.addr, &token).await;
-    expect_hello(&mut ws).await;
+    let (srv, phone) = paired().await;
+    let mut ws = connect(srv.addr, &phone).await;
     let click = ClientMsg::Click {
         button: MouseButton::Left,
     };
-    send(&mut ws, click.clone()).await;
-    send(&mut ws, ClientMsg::Text("สวัสดี ".into())).await;
-    send(&mut ws, click.clone()).await;
-    send(&mut ws, ClientMsg::Text("😀 hi".into())).await;
-    send(&mut ws, ClientMsg::KeyTap { mods: 1, hid: 0x06 }).await;
-    send(&mut ws, click).await;
+    ws.send(click.clone()).await;
+    ws.send(ClientMsg::Text("สวัสดี ".into())).await;
+    ws.send(click.clone()).await;
+    ws.send(ClientMsg::Text("😀 hi".into())).await;
+    ws.send(ClientMsg::KeyTap { mods: 1, hid: 0x06 }).await;
+    ws.send(click).await;
     // UTF-8 เสีย / HID ไม่รู้จัก → ignore ไม่ตัดการเชื่อมต่อ
-    ws.send(Message::Binary(vec![0x10, 0x02, 0x00, 0xE0, 0xB8].into()))
-        .await
-        .unwrap();
-    ws.send(Message::Binary(vec![0x11, 0x00, 0x01].into()))
-        .await
-        .unwrap();
-    ping_pong(&mut ws).await;
+    ws.send_bytes(&[0x10, 0x02, 0x00, 0xE0, 0xB8]).await;
+    ws.send_bytes(&[0x11, 0x00, 0x01]).await;
+    ws.ping_pong().await;
     let l = Ev::Click(MouseButton::Left);
     assert_eq!(
         srv.mock.wait_for(6).await,
@@ -467,43 +595,127 @@ async fn keyboard_and_mouse_keep_order() {
             l.clone(),
             Ev::Text("😀 hi".into()),
             Ev::KeyTap(1, 0x06),
-            l,
+            l
         ]
     );
 }
 
+async fn expect_state(ws: &mut Ws, keyboard: bool, paused: bool) {
+    loop {
+        match ws.recv().await {
+            Plain::Json(v) if v["type"] == "state" => {
+                assert_eq!(
+                    (v["keyboard"].as_bool(), v["paused"].as_bool()),
+                    (Some(keyboard), Some(paused))
+                );
+                return;
+            }
+            Plain::Close(c) => panic!("closed {c:?}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyboard_can_be_disabled() {
+    let (srv, phone) = paired().await;
+    let mut ws = connect(srv.addr, &phone).await;
+    ws.send(ClientMsg::Key {
+        hid: 0xE1,
+        down: true,
+    })
+    .await; // Shift ค้าง
+    ws.ping_pong().await;
+    srv.state.update_settings(|s| s.allow_keyboard = false);
+    expect_state(&mut ws, false, false).await;
+    ws.send(ClientMsg::Text("secret".into())).await;
+    ws.send(ClientMsg::KeyTap { mods: 0, hid: 0x04 }).await;
+    ws.send(ClientMsg::Click {
+        button: MouseButton::Left,
+    })
+    .await;
+    ws.ping_pong().await;
+    let ev = srv.mock.wait_for(3).await;
+    assert_eq!(
+        ev,
+        [
+            Ev::Key(0xE1, true),
+            Ev::Key(0xE1, false),
+            Ev::Click(MouseButton::Left)
+        ]
+    );
+    // hello ของ connection ใหม่บอกสถานะ
+    let mut ws2 = connect_channel(srv.addr, &phone, Channel::Ws).await;
+    let Plain::Json(v) = ws2.recv().await else {
+        panic!()
+    };
+    assert_eq!(v["keyboard"], false);
+}
+
+#[tokio::test]
+async fn pause_drops_input_and_releases_held() {
+    let (srv, phone) = paired().await;
+    let mut ws = connect(srv.addr, &phone).await;
+    ws.send(ClientMsg::Button {
+        button: MouseButton::Left,
+        down: true,
+    })
+    .await;
+    ws.send(ClientMsg::Key {
+        hid: 0xE0,
+        down: true,
+    })
+    .await;
+    ws.ping_pong().await;
+    srv.state.set_paused(true);
+    expect_state(&mut ws, true, true).await;
+    let ev = srv.mock.wait_for(4).await;
+    assert_eq!(
+        ev[..2],
+        [Ev::Button(MouseButton::Left, true), Ev::Key(0xE0, true)]
+    );
+    let mut released = ev[2..].to_vec();
+    released.sort_by_key(|e| format!("{e:?}"));
+    assert_eq!(
+        released,
+        [Ev::Button(MouseButton::Left, false), Ev::Key(0xE0, false)]
+    );
+    ws.send(ClientMsg::Move { dx: 1, dy: 1 }).await;
+    ws.send(ClientMsg::Text("x".into())).await;
+    ws.ping_pong().await; // ping ยังตอบ
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(srv.mock.events().len(), 4, "input ระหว่างหยุดต้องถูกทิ้ง");
+    srv.state.set_paused(false);
+    expect_state(&mut ws, true, false).await;
+    ws.send(ClientMsg::Move { dx: 1, dy: 1 }).await;
+    assert_eq!(srv.mock.wait_for(5).await[4], Ev::Move(1, 1));
+    // ปล่อยตอนหลุดไม่ซ้ำ (ปล่อยไปแล้ว)
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(srv.mock.events().len(), 5);
+}
+
 #[tokio::test]
 async fn disconnect_releases_held_keys() {
-    let srv = start().await;
-    let (token, _) = pair(&srv).await;
-    let mut ws = connect(srv.addr, &token).await;
-    expect_hello(&mut ws).await;
-    send(
-        &mut ws,
-        ClientMsg::Key {
-            hid: 0xE2,
-            down: true,
-        },
-    )
+    let (srv, phone) = paired().await;
+    let mut ws = connect(srv.addr, &phone).await;
+    ws.send(ClientMsg::Key {
+        hid: 0xE2,
+        down: true,
+    })
     .await; // Alt ค้าง
-    send(&mut ws, ClientMsg::KeyTap { mods: 0, hid: 0x2B }).await; // Tab
-    send(
-        &mut ws,
-        ClientMsg::Key {
-            hid: 0xE0,
-            down: true,
-        },
-    )
+    ws.send(ClientMsg::KeyTap { mods: 0, hid: 0x2B }).await; // Tab
+    ws.send(ClientMsg::Key {
+        hid: 0xE0,
+        down: true,
+    })
     .await; // Ctrl ค้าง
-    send(
-        &mut ws,
-        ClientMsg::Key {
-            hid: 0xE0,
-            down: false,
-        },
-    )
+    ws.send(ClientMsg::Key {
+        hid: 0xE0,
+        down: false,
+    })
     .await; // ปล่อย Ctrl เอง
-    ping_pong(&mut ws).await;
+    ws.ping_pong().await;
     drop(ws); // หลุดขณะ Alt ค้าง
     let ev = srv.mock.wait_for(5).await;
     assert_eq!(
@@ -513,26 +725,22 @@ async fn disconnect_releases_held_keys() {
             Ev::KeyTap(0, 0x2B),
             Ev::Key(0xE0, true),
             Ev::Key(0xE0, false),
-            Ev::Key(0xE2, false),
+            Ev::Key(0xE2, false)
         ]
     );
 }
 
 #[tokio::test]
 async fn mouse_still_works_with_long_text_queued() {
-    let srv = start().await;
-    let (token, _) = pair(&srv).await;
-    let mut ws = connect(srv.addr, &token).await;
-    expect_hello(&mut ws).await;
-    // ~20 × 30 ms = 600 ms ของข้อความในคิว
+    let (srv, phone) = paired().await;
+    let mut ws = connect(srv.addr, &phone).await;
     let long = "ก".repeat(170); // 510 ไบต์
     for _ in 0..20 {
-        send(&mut ws, ClientMsg::Text(long.clone())).await;
+        ws.send(ClientMsg::Text(long.clone())).await;
     }
-    // ระหว่างนั้น ping ยังตอบทันที (session ไม่ถูกบล็อก) และเมาส์เข้าคิวต่อท้าย
-    let worst = ping_pong(&mut ws).await;
+    let worst = ws.ping_pong().await;
     for _ in 0..50 {
-        send(&mut ws, ClientMsg::Move { dx: 2, dy: 1 }).await;
+        ws.send(ClientMsg::Move { dx: 2, dy: 1 }).await;
     }
     assert!(worst < Duration::from_millis(100), "ping ช้า: {worst:?}");
     let started = std::time::Instant::now();
@@ -573,33 +781,16 @@ async fn mouse_latency_through_worker() {
         fn key(&self, _: u8, _: bool) {}
         fn key_tap(&self, _: u8, _: u8) {}
     }
-    let state = AppState::new(
-        Loaded {
-            data: Data::default(),
-            backup: None,
-        },
-        None,
-        "TEST-PC".into(),
-    );
-    let pin = state.snapshot().pin;
-    let quick_touchpad::state::PairOutcome::Paired { token, .. } = state.try_pair(&pin, "Android")
-    else {
-        panic!("pair")
-    };
+    let state = new_state();
     let stamp = Arc::new(Stamp::default());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(server::serve(
-        listener,
-        ServerCtx::new(Arc::clone(&state), stamp.clone()),
-    ));
-    let mut ws = connect(addr, &token).await;
-    expect_hello(&mut ws).await;
+    let addr = serve(&state, stamp.clone()).await;
+    let phone = pair(addr, &state).await;
+    let mut ws = connect(addr, &phone).await;
     // 300 move ห่างกัน 8 ms (~120 Hz) — dx ไม่ซ้ำกันเพื่อจับคู่เวลา
     let mut sent = Vec::new();
     for i in 1..=300 {
         sent.push(std::time::Instant::now());
-        send(&mut ws, ClientMsg::Move { dx: i, dy: 0 }).await;
+        ws.send(ClientMsg::Move { dx: i, dy: 0 }).await;
         tokio::time::sleep(Duration::from_millis(8)).await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -611,7 +802,7 @@ async fn mouse_latency_through_worker() {
     lat.sort();
     let p = |q: f64| lat[((lat.len() - 1) as f64 * q) as usize];
     eprintln!(
-        "mouse latency ws→backend: n={} p50={:?} p99={:?} max={:?}",
+        "mouse latency ws→backend (encrypted): n={} p50={:?} p99={:?} max={:?}",
         lat.len(),
         p(0.5),
         p(0.99),
@@ -619,4 +810,32 @@ async fn mouse_latency_through_worker() {
     );
     assert_eq!(lat.len(), 300, "ไม่ควรรวม move ที่มาห่างกัน 8 ms");
     assert!(p(0.99) < Duration::from_millis(20));
+}
+
+/// หน้าต่างปิดระหว่าง start กับ finish → PIN/QR เปลี่ยนทันที (proof_c ที่ถูกดักไปเดา PIN ได้ ต้องใช้ไม่ได้แล้ว)
+#[tokio::test]
+async fn pairing_closed_mid_flow_rotates_secrets() {
+    let state = new_state();
+    let addr = serve(&state, Arc::new(Mock::default())).await;
+    let pin = state.snapshot().pin;
+    let qr = state.snapshot().qr_secret;
+    let (kp, pair_id, spk, sn) = pair_start(addr).await.unwrap();
+    state.set_window_open(false);
+    let t = crypto::transcript(&kp.public, &spk, &sn);
+    let proof_c = crypto::proof_client(pin.as_bytes(), &t);
+    let (status, body) = http(
+        addr,
+        "POST",
+        "/api/pair/finish",
+        &format!(
+            r#"{{"pair_id":"{pair_id}","mode":"pin","proof_c":"{}"}}"#,
+            crypto::b64(&proof_c)
+        ),
+    )
+    .await;
+    assert_eq!(status, 423, "{body}");
+    let snap = state.snapshot();
+    assert_ne!(snap.pin, pin);
+    assert_ne!(snap.qr_secret, qr);
+    assert!(snap.devices.is_empty());
 }

@@ -8,8 +8,8 @@
 
 use super::ServerCtx;
 use crate::control::{
-    AppCommand, LONG_POLL_TIMEOUT, PreferredIp, RemoveDevice, SECRET_HEADER, SHOW_HEADER,
-    SettingsPatch,
+    AppCommand, LONG_POLL_TIMEOUT, LocalAction, PreferredIp, RemoveDevice, SECRET_HEADER,
+    SHOW_HEADER, SettingsPatch,
 };
 use crate::pairing;
 use axum::Json;
@@ -135,6 +135,17 @@ pub async fn settings(State(ctx): State<ServerCtx>, body: Bytes) -> Response {
         }
         Err(r) => r,
     }
+}
+
+/// `POST /local/action`
+pub async fn action(State(ctx): State<ServerCtx>, body: Bytes) -> Response {
+    match parse::<LocalAction>(&body) {
+        Ok(LocalAction::SetPaused(p)) => ctx.state.set_paused(p),
+        Ok(LocalAction::SkipUpdate) => ctx.state.skip_update(),
+        Ok(LocalAction::Command(c)) => (ctx.commands)(c),
+        Err(r) => return r,
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn dismiss_notice(State(ctx): State<ServerCtx>) -> StatusCode {

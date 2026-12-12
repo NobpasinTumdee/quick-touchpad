@@ -109,6 +109,7 @@ html, body {
 }
 .dot.ok { background: var(--ok); }
 .dot.bad { background: var(--err); }
+.dot.paused { background: var(--warn); }
 .status-text { flex: 1; font-size: .92rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .icon-btn {
   width: 40px; height: 40px;
@@ -130,6 +131,19 @@ html, body {
   text-align: center;
 }
 .audio-status.warn { color: var(--warn); }
+.bookmark-tip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 12px 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 14px;
+  line-height: 1.4;
+}
+.bookmark-tip[hidden] { display: none; }
+.bookmark-tip p { flex: 1; margin: 0; }
 
 .pad {
   flex: 1;

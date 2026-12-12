@@ -1,50 +1,144 @@
-# Quick Touchpad — Protocol (version 2)
+# Quick Touchpad — Protocol (version 3)
 
-เอกสารนี้คือสัญญาระหว่าง server (`src/server/`, `src/protocol.rs`) กับหน้าเว็บ (`web/app.js`)
-**แก้ protocol ต้องแก้ครบชุด:** `protocol.rs` + unit test + เอกสารนี้ + `app.js` / `kbd-core.js` (เสียง: `server/audio.rs` + `web/audio.js`)
+เอกสารนี้คือสัญญาระหว่าง server (`src/server/`, `src/protocol.rs`, `src/crypto.rs`) กับหน้าเว็บ
+(`web/app.js`, `web/qt-crypto.js`, `web/audio.js`)
+**แก้ protocol ต้องแก้ครบชุด:** `protocol.rs`/`crypto.rs` + unit test + test vector (`tests/vectors/crypto-v3.json`)
++ เอกสารนี้ + `app.js` / `qt-crypto.js` / `kbd-core.js` (เสียง: `server/audio.rs` + `web/audio.js`)
 
-- protocol version ปัจจุบัน: **2** (ส่งใน `GET /api/info` และข้อความ `hello`)
-  - v2 (0.3.0): เพิ่มคีย์บอร์ด `0x10–0x12` — server v1 ignore type ที่ไม่รู้จัก จึงไม่พัง แต่พิมพ์ไม่ได้
-- ทุก endpoint ยอมรับเฉพาะ IP ต้นทางที่เป็น loopback / private / CGNAT-VPN / link-local
-  (`127/8`, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`) — อื่นๆ ได้ `403`
-  เว้นแต่ตั้ง `allow_public_ips: true` ใน `data.json`
+- protocol version ปัจจุบัน: **3** (ส่งใน `GET /api/info` และข้อความ `hello`)
+  - v2 (0.3.0): เพิ่มคีย์บอร์ด `0x10–0x12`
+  - v3 (0.4.0): จับคู่ด้วย X25519 + พิสูจน์ secret ทั้งสองฝ่าย, ยืนยันตัวตนแบบ challenge, เข้ารหัสทุกข้อความ
+    (XSalsa20-Poly1305) — **ไม่เข้ากันกับ v2**: มือถือ v0.3 ได้ 4001 แล้วต้องจับคู่ใหม่ 1 ครั้ง
+- primitive ที่ใช้ (ห้ามเพิ่มเอง): X25519, HMAC-SHA512 (RFC 2104), XSalsa20-Poly1305 (`crypto_secretbox` / `nacl.secretbox`)
+- base64url = RFC 4648 §5 **ไม่มี padding**; `‖` = ต่อไบต์; ข้อความ ASCII ใน HMAC ไม่มีตัวปิดท้าย
+
+## ด่านตรวจของทุก request (`src/server/guard.rs`)
+
+1. **IP ต้นทาง**: loopback หรือ private (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) ที่อยู่ใน subnet ของ interface
+   ใด interface หนึ่ง; `100.64/10` เฉพาะเมื่อเครื่องมี interface ในช่วงนั้น (Tailscale); มี interface `/32` (VPN)
+   → ผ่อนเป็น "ช่วง private" — อื่นๆ `403` (เว้นแต่ `allow_public_ips: true` ใน `data.json`)
+2. **`Host`** ต้องเป็น IP ของเครื่องนี้ / loopback / `localhost` / `<COMPUTERNAME>.local` (ไม่สนตัวพิมพ์)
+   และพอร์ตต้องตรง → ไม่งั้น `403` (กัน DNS rebinding)
+3. **`Origin`** ต้องเท่ากับ `http://<Host>` สำหรับ WebSocket upgrade และ `POST /api/*` (ไม่มี = `403`);
+   `/local/*` ห้ามมี `Origin` เลย
+4. `/ws`, `/audio`, `/api/pair/*` จากเครื่องนี้เอง (loopback / IP ของเครื่อง / subnet ของ adapter เสมือน
+   WSL·Hyper-V·Docker·VirtualBox·VMware) → `403` เว้นแต่รันด้วย `--allow-local` (หรือ `--dry-run`)
+5. ทุกคำตอบมี `Content-Security-Policy` (`default-src 'self'`, `connect-src 'self' ws://<Host>`,
+   `frame-ancestors 'none'`, …), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`
+
+ขีดจำกัด: TCP connection พร้อมกัน ≤ 64 (เกิน → ปิดทันที), header ต้องครบใน 10 วินาที, request ต้องเสร็จใน 35 วินาที
+(ไม่นับ WebSocket หลัง upgrade), ไม่มี keep-alive, body ของ `/api/*` ≤ 1 KB (`413`)
 
 ## HTTP API
 
 | Method | Path | ผลลัพธ์ |
 |---|---|---|
 | GET | `/` (`/index.html`) | หน้าเว็บ (`Cache-Control: no-cache`) |
-| GET | `/app.js`, `/kbd-core.js`, `/audio.js`, `/style.css`, `/manifest.webmanifest` | static (`no-cache`) |
+| GET | `/vendor/nacl-fast.js`, `/qt-crypto.js`, `/kbd-core.js`, `/audio.js`, `/app.js`, `/style.css`, `/manifest.webmanifest` | static (`no-cache`) — โหลดตามลำดับนี้ |
 | GET | `/icon.png` | ไอคอน 180×180 (`max-age=86400`) |
-| GET | `/api/info` | `{ "name": "<COMPUTERNAME>", "version": "0.3.0", "protocol": 2 }` |
-| POST | `/api/pair` | จับคู่ด้วย PIN (ดูด้านล่าง) |
-| GET | `/ws?t=<token>` | WebSocket (เมาส์) |
-| GET | `/audio?t=<token>` | WebSocket (เสียงจาก PC) — ดู "Audio WebSocket" |
+| GET | `/api/info` | `{ "name": "<COMPUTERNAME>", "version": "0.4.0", "protocol": 3 }` |
+| POST | `/api/pair/start`, `/api/pair/finish` | จับคู่ (ดูด้านล่าง) |
+| GET | `/ws?d=<device_id>` | WebSocket (เมาส์ + คีย์บอร์ด) |
+| GET | `/audio?d=<device_id>` | WebSocket (เสียงจาก PC) |
 | * | `/local/*` | API ภายในเครื่องสำหรับโปรเซสหน้าต่าง — ดู "Local control API" |
 
-### `POST /api/pair`
+## การจับคู่
 
-Request body (JSON, สูงสุด 1 KB): `{ "pin": "1234" }`
+**รับการจับคู่เฉพาะตอนหน้าต่าง Quick Touchpad บน PC เปิดอยู่** (หรือรันแบบ `--headless`) — ไม่งั้น `423 pairing_closed`
+
+secret `S` ที่มือถือรู้จากทางอื่น (ไม่ผ่านเครือข่าย):
+- **QR** (`mode: "qr"`): 16 ไบต์สุ่ม ใน URL ของ QR `http://<ip>:<port>/#p=<base64url 22 ตัว>` (อยู่หลัง `#` → ไม่ถูกส่งถึง server)
+- **PIN** (`mode: "pin"`): PIN 4 หลัก เป็นไบต์ UTF-8 (`"1234"`)
+- PIN และ QR secret ใช้ได้ครั้งเดียว และถูกสร้างใหม่**พร้อมกัน**ทุกครั้งที่จับคู่สำเร็จ / กด "สร้าง PIN ใหม่";
+  ผิดรวมกัน 5 ครั้ง (ทั้งสองแบบ) → ล็อกจนกด "สร้าง PIN ใหม่"
+
+```
+มือถือ                                                   PC
+cpk, csk = X25519 keypair ใหม่
+POST /api/pair/start {cpk}                      ──►      spk, ssk = X25519 keypair ใหม่, sn = 16 ไบต์สุ่ม
+                                                ◄──      {pair_id, spk, sn}     (เก็บ 60 วินาที, ≤ 8 รายการ)
+T       = "qt-pair-v3" ‖ cpk ‖ spk ‖ sn
+shared  = X25519(csk, spk)                               shared = X25519(ssk, cpk)
+proof_c = HMAC(S, "client" ‖ T)
+POST /api/pair/finish {pair_id, mode, proof_c}  ──►      ตรวจ proof_c (constant-time) — ผิด = ผิด 1 ครั้ง
+                                                         K = HMAC(shared, "device-key" ‖ T)[0..32] → data.json (DPAPI)
+                                                ◄──      {device_id, proof_s = HMAC(S, "server" ‖ T), pc_name}
+ตรวจ proof_s — ผิด → ทิ้งทุกอย่าง ไม่บันทึก
+K = HMAC(shared, "device-key" ‖ T)[0..32] → localStorage
+```
+
+- `pair_id` หนึ่งตัวลอง `finish` ได้ครั้งเดียว (ผิดแล้วต้อง `start` ใหม่); public key เป็นศูนย์หลัง X25519 (low-order) → `400`
+- `HMAC` = HMAC-SHA512 ทั้งเอกสาร
+
+### `POST /api/pair/start`
+
+Request: `{ "cpk": "<base64url 32 ไบต์>" }`
 
 | Status | Body | ความหมาย |
 |---|---|---|
-| 200 | `{ "token": "<64 hex>", "device_id": "<8 hex>", "pc_name": "..." }` | สำเร็จ — PIN เดิมใช้ไม่ได้อีก (PIN ใหม่ถูกสร้างทันที) |
-| 401 | `{ "error": "wrong_pin", "attempts_left": n }` | PIN ผิด (ตอบหลังหน่วง 800 ms) |
-| 423 | `{ "error": "locked" }` | ผิดครบ 5 ครั้ง (รวมครั้งที่ทำให้ล็อก) — ต้องกด "สร้าง PIN ใหม่" บน PC |
-| 400 | `{ "error": "bad_request" }` | JSON ผิด หรือ PIN ไม่ใช่ตัวเลข 4 หลัก (ไม่นับเป็นครั้งที่ผิด) |
-| 413 | – | body เกิน 1 KB |
-| 500 | `{ "error": "internal" }` | สุ่ม token ไม่ได้ (OS RNG ใช้ไม่ได้) |
+| 200 | `{ "pair_id": "<16 hex>", "spk": "<b64url 32>", "sn": "<b64url 16>" }` | เริ่มแล้ว (อายุ 60 วินาที) |
+| 400 | `{ "error": "bad_request" }` | JSON/ความยาวผิด หรือ key low-order (ไม่นับเป็นครั้งที่ผิด) |
+| 423 | `{ "error": "pairing_closed" }` | หน้าต่างบน PC ไม่ได้เปิด → มือถือแสดง "เปิดหน้าต่าง Quick Touchpad บน PC ก่อน" |
+| 423 | `{ "error": "locked" }` | ผิดครบ 5 ครั้ง — ต้องกด "สร้าง PIN ใหม่" บน PC |
+| 500 | `{ "error": "internal" }` | OS RNG ใช้ไม่ได้ |
+
+### `POST /api/pair/finish`
+
+Request: `{ "pair_id": "...", "mode": "qr" | "pin", "proof_c": "<b64url 64>" }`
+
+| Status | Body | ความหมาย |
+|---|---|---|
+| 200 | `{ "device_id": "<8 hex>", "proof_s": "<b64url 64>", "pc_name": "..." }` | สำเร็จ — PIN และ QR เดิมใช้ไม่ได้อีก |
+| 401 | `{ "error": "wrong_secret", "attempts_left": n }` | proof ผิด (ตอบหลังหน่วง 800 ms) |
+| 423 | `{ "error": "locked" }` / `{ "error": "pairing_closed" }` | ล็อก (หน่วง 800 ms) / หน้าต่างปิดไปแล้ว |
+| 410 | `{ "error": "expired" }` | `pair_id` ไม่มี / หมดอายุ / ใช้ไปแล้ว — เริ่มใหม่ (ไม่นับ) |
+| 400 | `{ "error": "bad_request" }` | JSON / mode / ความยาวผิด (ไม่นับ) |
 
 ชื่ออุปกรณ์มาจาก `User-Agent`: `iPhone` / `iPad` / `Android` / `มือถือ` (ซ้ำ → `iPhone 2`, …)
 
-## WebSocket
+**ข้อจำกัดของโหมด PIN:** PIN มีแค่ 10 000 แบบ
+- คนที่**แค่ดักฟัง**: ได้ `T` และ `proof_c` → ลองทุก PIN แบบ offline ได้ PIN (ซึ่งใช้ไปแล้ว) แต่**ไม่ได้ `K`**
+  (ต้องมี secret key ของ X25519 ฝั่งใดฝั่งหนึ่ง)
+- คนที่**แทรกกลางทาง (active MITM) ตอนจับคู่ด้วย PIN**: สลับ public key ของตัวเองเข้าไป แล้วลอง PIN จาก `proof_c`
+  ของมือถือแบบ offline (เสี้ยววินาที) จากนั้นจับคู่กับ PC ด้วย PIN นั้นและตอบ `proof_s` ให้มือถือได้ → **ควบคุม session ได้**
+- โหมด **QR** ใช้ secret 128 บิตที่เดาไม่ได้ → MITM ทำแบบนี้ไม่ได้ — **แนะนำ QR**; ใช้ PIN เมื่อสแกนไม่ได้และเครือข่ายไว้ใจได้
+  (รายละเอียดใน `docs/SECURITY.md`)
 
-- URL: `ws://<host>:<port>/ws?t=<token>`, client ตั้ง `binaryType = "arraybuffer"`
-- ขนาดข้อความ/frame สูงสุด 1 KB, เปิดพร้อมกันได้สูงสุด 8 connection (เกิน → HTTP 503 ก่อน upgrade)
-- หลัง upgrade server ตรวจ token:
-  - ไม่ถูกต้อง → Close **4001** `"unpaired"`
-  - ถูกต้อง → ส่ง text JSON `{"type":"hello","protocol":2,"pc_name":"..."}`
-    (client ถือว่า "เชื่อมต่อแล้ว" เมื่อได้ hello)
+## ยืนยันตัวตนและเข้ารหัสของ `/ws` และ `/audio` (`src/server/secure.rs`)
+
+```
+มือถือ                                            PC
+GET /ws?d=<device_id>   (Origin ถูกต้อง)   ──►    device id ไม่รู้จัก → Close 4001 (ไม่มี challenge)
+                                           ◄──    text {"type":"challenge","sn":"<b64url 16>"}
+cn = 16 ไบต์สุ่ม
+mac = HMAC(K, "auth" ‖ channel ‖ sn ‖ cn)
+text {"type":"auth","cn":…,"mac":"<b64url 64>"}  ──►  ตรวจ mac — ผิด → Close 4001
+                                                      ไม่ตอบใน 5 วินาที / รูปแบบผิด → ปิดเฉยๆ (ไม่ใช่ 4001)
+Ks = HMAC(K, "session" ‖ channel ‖ sn ‖ cn)[0..32]   (ทั้งสองฝั่ง)
+                                           ◄──    secretbox: {"type":"hello",…} / {"type":"format"|"ready",…}
+```
+
+- `channel` = `"ws"` หรือ `"audio"` (กุญแจของสอง channel ต่างกัน — สลับข้อความข้าม channel ไม่ได้)
+- หลังจากนั้น**ทุกข้อความ** (ทั้งสองทิศ) เป็น binary = `secretbox(plaintext, nonce, Ks)` = `tag(16) ‖ ciphertext`
+  - `nonce` (24 ไบต์) = `[ทิศทาง 1 ไบต์][0 × 15][counter u64 LE]` — client→server `0x01`, server→client `0x02`
+  - counter ของแต่ละทิศเริ่มที่ 0 เพิ่มทีละ 1 **ไม่ส่งในข้อความ** → ข้อความหาย/ซ้ำ/สลับ = ถอดไม่ผ่าน
+  - plaintext ไบต์แรก: `0x00` = ข้อความ binary ของ protocol (ตามตารางด้านล่าง), `0x01` = JSON UTF-8
+- ถอดไม่ผ่าน (ถูกแก้ / ส่งซ้ำ / ข้าม / text frame หลังยืนยัน) → server ปิดด้วย **4002**, client ทิ้ง connection แล้วต่อใหม่
+- ข้อความแรกที่เข้ารหัสจาก server (`hello` / `format` / `ready`) พิสูจน์ว่า server รู้ `K` — client ถือว่าเชื่อมต่อเมื่อถอดผ่าน
+- อุปกรณ์ถูกลบจาก PC → server ส่ง JSON (เข้ารหัส) `{"type":"unpaired"}` แล้วปิด 4001; client **ลบกุญแจเฉพาะเมื่อได้ข้อความนี้**
+  (close 4001 อย่างเดียวปลอมได้ → ไปหน้าจับคู่แต่เก็บกุญแจไว้ — ดู SECURITY.md ข้อ 10)
+- connection ที่ยังไม่ยืนยันตัวตน: รวมไม่เกิน 4 / IP ละไม่เกิน 2 (เกิน → `503` ก่อน upgrade)
+- test vector ข้ามภาษา: `tests/vectors/crypto-v3.json` (สร้างจาก Rust, ตรวจทั้ง `cargo test` และ `node --test`)
+
+## WebSocket `/ws`
+
+- `binaryType = "arraybuffer"`, ขนาดข้อความ/frame สูงสุด 1 KB, ≤ 8 connection (เกิน → `503` ก่อน upgrade)
+- JSON จาก server (เข้ารหัส):
+  - `{"type":"hello","protocol":3,"pc_name":"...","keyboard":true,"paused":false}` — หลังยืนยันตัวตน
+  - `{"type":"state", …field เดียวกับ hello}` — เมื่อ PC เปลี่ยน "อนุญาตคีย์บอร์ด" / "หยุดรับคำสั่งชั่วคราว"
+    - `keyboard: false` → มือถือซ่อน ⌨ และ server ignore `0x10–0x12`
+    - `paused: true` → มือถือแสดง "PC หยุดรับคำสั่งชั่วคราว", server ทิ้ง input ทั้งหมด (ping ยังตอบ)
+      และปล่อยทุกปุ่ม/คีย์ที่ค้างทันที
 
 ### Binary messages (little-endian)
 
@@ -111,14 +205,15 @@ Request body (JSON, สูงสุด 1 KB): `{ "pin": "1234" }`
 - type ที่ไม่รู้จัก → ignore (ไม่ตัดการเชื่อมต่อ)
 - payload สั้นกว่าที่กำหนด / btn ไม่รู้จัก → ignore
 - payload ยาวกว่าที่กำหนด → อ่านเฉพาะส่วนที่รู้จัก (เวอร์ชันหน้าต่อท้าย field ได้) — `0x10` อ่านตาม `len`
-- text message จาก client → ignore (แต่นับเป็น activity)
+- JSON จาก client (tag `0x01`) / plaintext tag ที่ไม่รู้จัก → ignore (แต่นับเป็น activity)
 
 ### Close codes
 
 | Code | Reason | ความหมาย / สิ่งที่ client ทำ |
 |---|---|---|
 | 1001 | `shutdown` | ปิดโปรแกรมบน PC → reconnect แบบ backoff ตามปกติ |
-| 4001 | `unpaired` | token ไม่ถูกต้อง หรืออุปกรณ์ถูกลบจาก PC (ปิดภายใน 1 วินาที) → ล้าง token กลับหน้าจับคู่ |
+| 4001 | `unpaired` | device id ไม่รู้จัก / MAC ผิด / อุปกรณ์ถูกลบจาก PC (ปิดภายใน 1 วินาที) / มือถือ v0.3 (`?t=`) → ล้างข้อมูลจับคู่ กลับหน้าจับคู่ |
+| 4002 | `decrypt_failed` | ถอดรหัสข้อความไม่ผ่าน (ถูกแก้/ส่งซ้ำ/ข้าม) → ต่อใหม่ (ไม่ลบการจับคู่) |
 | 4003 | `audio_disabled` | (`/audio` เท่านั้น) PC ปิด "อนุญาตให้มือถือฟังเสียง" → หยุดเล่น ไม่ต่อใหม่เอง (รอผู้ใช้แตะปุ่มลำโพง) |
 | อื่นๆ | – | หลุดชั่วคราว → reconnect แบบ backoff |
 
@@ -135,19 +230,21 @@ Request body (JSON, สูงสุด 1 KB): `{ "pin": "1234" }`
 
 แยกจาก `/ws` เพื่อไม่ให้ข้อมูลเสียง (ใหญ่) หน่วงข้อความเมาส์ (head-of-line blocking)
 
-- URL: `ws://<host>:<port>/audio?t=<token>`, `binaryType = "arraybuffer"`
+- URL: `ws://<host>:<port>/audio?d=<device_id>`, `binaryType = "arraybuffer"`
 - ผู้ฟังพร้อมกันสูงสุด **4** connection (เกิน → HTTP 503 ก่อน upgrade)
-- หลัง upgrade: token ผิด → **4001**, PC ปิดการส่งเสียง → **4003**
+- ยืนยันตัวตนแบบเดียวกับ `/ws` (channel `"audio"`): ผิด → **4001**; ผ่านแต่ PC ปิดการส่งเสียง → **4003**
+- ทุกข้อความด้านล่างเข้ารหัส (JSON = tag `0x01`, frame/pong = tag `0x00`)
 - PC เริ่มจับเสียง (WASAPI loopback ของลำโพงหลัก) เมื่อมีผู้ฟังคนแรก และหยุด 2 วินาทีหลังผู้ฟังคนสุดท้ายออก
 
 ### Server → Client
 
-1. **text** (ก่อน frame แรกเสมอ และส่งซ้ำเมื่อ format เปลี่ยน เช่นเปลี่ยนลำโพง หรือหลัง client ตามไม่ทัน):
+0. **JSON** `{"type":"ready"}` — ข้อความแรก ถ้ายังไม่มี format (PC เพิ่งเริ่มจับเสียง)
+1. **JSON** (ก่อน frame แรกเสมอ และส่งซ้ำเมื่อ format เปลี่ยน เช่นเปลี่ยนลำโพง หรือหลัง client ตามไม่ทัน):
    ```json
    {"type":"format","sample_rate":48000,"channels":2,"codec":"s16le","frame_ms":20}
    ```
    `sample_rate` = rate เดิมของอุปกรณ์ (ไม่ resample, เช่น 44100 / 48000 / 96000)
-2. **binary** frame: `[seq:u32 LE][pcm]` — pcm = s16le stereo interleaved (L R L R …) ยาว `frame_ms`
+2. **binary** frame (tag `0x00`): `[seq:u32 LE][pcm]` — pcm = s16le stereo interleaved (L R L R …) ยาว `frame_ms`
    (48 kHz → 960 sample/ช่อง = 3840 ไบต์ + header 4) ≈ 1.5 Mbps
    - `seq` เพิ่มทีละ 1 ต่อ frame ที่ PC สร้าง; ช่องว่างของ seq = frame ถูกข้าม
 3. **binary** `0x0A` = pong (ตอบ ping)
@@ -165,7 +262,7 @@ client ตามไม่ทัน (อ่านช้า) → server **ข้�
 
 ### Close codes
 
-`1001` ปิดโปรแกรม, `4001` ไม่ได้จับคู่/ถูกลบ, `4003` PC ปิดการส่งเสียง (ส่งให้ connection ที่เปิดอยู่ทันทีเมื่อปิด setting)
+`1001` ปิดโปรแกรม, `4001` ไม่ได้จับคู่/ถูกลบ, `4002` ถอดรหัสไม่ผ่าน, `4003` PC ปิดการส่งเสียง (ส่งให้ connection ที่เปิดอยู่ทันทีเมื่อปิด setting)
 
 ### การเล่นฝั่งเว็บ (`web/audio.js`)
 
@@ -191,12 +288,21 @@ client ตามไม่ทัน (อ่านช้า) → server **ข้�
 | POST | `/local/new-pin` | – | `204` สร้าง PIN ใหม่ (ปลดล็อก) |
 | POST | `/local/remove-device` | `{"id":"<8 hex>"}` | `204` (id ไม่มีอยู่ก็ `204`) |
 | POST | `/local/preferred-ip` | `{"ip":"192.168.1.10"}` | `204` |
-| POST | `/local/settings` | `{"allow_audio":bool?, "run_as_admin":bool?}` (field ไหนไม่ส่ง = ไม่เปลี่ยน) | `204` |
+| POST | `/local/settings` | `{"allow_audio":bool?, "allow_keyboard":bool?, "run_as_admin":bool?, "auto_update_check":bool?}` (field ไหนไม่ส่ง = ไม่เปลี่ยน) | `204` |
+| POST | `/local/action` | `{"SetPaused":bool}` · `"SkipUpdate"` · `{"Command":<AppCommand>}` | `204` (รูปแบบผิด `400`) |
 | POST | `/local/dismiss-notice` | – | `204` ปิดข้อความแจ้งเตือน |
 | POST | `/local/restart-elevated` | – | `202` โปรเซสหลักเปิดตัวเองใหม่แบบ Admin (UAC) |
 | POST | `/local/quit` | – | `202` ปิดโปรแกรม |
 | POST | `/local/show` | – | `200` + header `X-Quick-Touchpad: 1` — เปิด/นำหน้าต่างขึ้นมา (ไม่ต้องใช้ secret; ใช้ตอนเปิด exe ซ้ำ) |
 
-Snapshot (field หลัก): `version`, `app_version`, `pc_name`, `elevated`, `server_status`, `port`, `pin`, `locked`,
-`attempts_left`, `preferred_ip`, `ips[] {ip,label,is_vpn,preferred}`,
-`devices[] {id,name,online,listening_audio,…}`, `settings {allow_audio,run_as_admin,tray_hint_shown}`, `notice`
+`AppCommand` ที่ส่งผ่าน `/local/action` ได้: `{"SetAutostart":bool}`, `"RefreshAutostart"`, `"CheckUpdate"`,
+`"InstallUpdate"` (ติดตั้งเฉพาะเมื่อผู้ใช้กด — ไม่มีทางอื่นที่สั่งติดตั้ง), `"OpenReleasePage"` — ทั้งหมดถูกส่งต่อไปทำบน main thread
+
+Snapshot (field หลัก): `version`, `app_version`, `pc_name`, `elevated`, `server_status`, `port`, `pin`, `qr_secret`,
+`pairing_open`, `paused`, `locked`, `attempts_left`, `preferred_ip`, `ips[] {ip,label,is_vpn,preferred,dhcp,public_network}`,
+`devices[] {id,name,online,listening_audio,…}`, `settings {allow_audio,allow_keyboard,run_as_admin,auto_update_check}`, `notice`,
+`autostart {installed,enabled,disabled_by_windows,busy}`, `update {checking,working,checked,available,release_url,error,portable}`,
+`mdns_ok` (`<pc_name>.local` resolve เป็น IP ของเครื่องนี้ได้ — ทดสอบตอนหน้าต่างเปิด)
+
+`dhcp` / `public_network` / `mdns_ok` อ่านเฉพาะตอนหน้าต่างเปิด (ทุก ~1 นาที, PowerShell `Get-NetConnectionProfile` /
+`Get-NetIPInterface` ด้วย path เต็มใน System32) — ตอนอยู่ใน tray ไม่มีงานเบื้องหลัง

@@ -395,7 +395,7 @@ mod tests {
     fn hello_contains_protocol_version() {
         let v: serde_json::Value = serde_json::from_str(&hello_json("PC")).unwrap();
         assert_eq!(v["type"], "hello");
-        assert_eq!(v["protocol"], 2);
+        assert_eq!(v["protocol"], 3);
         assert_eq!(v["pc_name"], "PC");
     }
 }

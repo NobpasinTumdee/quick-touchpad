@@ -5,26 +5,33 @@
 //! - task ที่ panic (handler / session) ไม่พาทั้งโปรแกรมล้ม (`panic = "unwind"`)
 
 pub mod audio;
+pub mod guard;
 pub mod http;
 pub mod local;
+pub mod secure;
 pub mod ws;
 
 use crate::audio::{AudioHub, default_source};
+use crate::config::{HTTP_HEADER_TIMEOUT, HTTP_MAX_CONNECTIONS, HTTP_REQUEST_TIMEOUT};
 use crate::control::AppCommand;
 use crate::input::InputBackend;
 use crate::input::worker::InputQueue;
+use crate::netinfo::IfaceCache;
 use crate::state::{AppState, ServerStatus};
 use crate::{netinfo, pairing};
 use axum::Router;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit};
 use axum::http::StatusCode;
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::middleware;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tower::ServiceExt;
 
 /// ช่วงห่างระหว่างการลอง bind ซ้ำ
 const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -43,6 +50,14 @@ pub struct ServerCtx {
     pub commands: CommandFn,
     /// ตัวกระจายเสียงของ `/audio`
     pub audio: AudioHub,
+    /// พอร์ตที่ฟังอยู่จริง (ตั้งใน [`serve`]) — ใช้ตรวจ `Host`
+    pub port: u16,
+    /// ยอมให้ `/ws`, `/audio`, การจับคู่ มาจากเครื่องนี้เอง (`--allow-local` / `--dry-run` / เทสต์)
+    pub allow_local: bool,
+    /// interface ของเครื่อง (cache) — ตรวจ IP ต้นทางและ `Host`
+    pub ifaces: Arc<IfaceCache>,
+    /// connection ที่ยังไม่ยืนยันตัวตน (S30)
+    pub unauth: secure::UnauthBudget,
 }
 
 impl ServerCtx {
@@ -54,7 +69,16 @@ impl ServerCtx {
             control_secret: pairing::new_token().unwrap_or_default().into(),
             commands: Arc::new(|_| {}),
             audio: AudioHub::new(default_source()),
+            port: 0,
+            allow_local: false,
+            ifaces: Arc::new(IfaceCache::new()),
+            unauth: secure::UnauthBudget::default(),
         }
+    }
+
+    pub fn with_allow_local(mut self, allow: bool) -> Self {
+        self.allow_local = allow;
+        self
     }
 
     pub fn with_audio(mut self, hub: AudioHub) -> Self {
@@ -73,26 +97,30 @@ impl ServerCtx {
     }
 }
 
-/// สร้าง router พร้อม middleware กรอง IP
+/// สร้าง router พร้อมด่านตรวจ ([`guard::check_request`])
 pub fn router(ctx: ServerCtx) -> Router {
+    let small = || DefaultBodyLimit::max(crate::config::MAX_PAIR_BODY_BYTES);
     Router::new()
         .route("/", get(http::index))
         .route("/index.html", get(http::index))
         .route("/app.js", get(http::app_js))
+        .route("/audio.js", get(http::audio_js))
+        .route("/kbd-core.js", get(http::kbd_core_js))
+        .route("/qt-crypto.js", get(http::qt_crypto_js))
+        .route("/vendor/nacl-fast.js", get(http::nacl_js))
         .route("/style.css", get(http::style_css))
         .route("/icon.png", get(http::icon_png))
         .route("/manifest.webmanifest", get(http::manifest))
         .route("/api/info", get(http::info))
-        .route(
-            "/api/pair",
-            post(http::pair).layer(DefaultBodyLimit::max(crate::config::MAX_PAIR_BODY_BYTES)),
-        )
+        .route("/api/pair/start", post(http::pair_start).layer(small()))
+        .route("/api/pair/finish", post(http::pair_finish).layer(small()))
         .route("/ws", get(ws::handler))
         .route("/audio", get(self::audio::handler))
-        .route("/audio.js", get(http::audio_js))
-        .route("/kbd-core.js", get(http::kbd_core_js))
         .merge(local_router(&ctx))
-        .layer(middleware::from_fn_with_state(ctx.clone(), ip_filter))
+        .layer(middleware::from_fn_with_state(
+            ctx.clone(),
+            guard::check_request,
+        ))
         .with_state(ctx)
 }
 
@@ -114,6 +142,7 @@ fn local_router(ctx: &ServerCtx) -> Router<ServerCtx> {
         .route("/local/dismiss-notice", post(local::dismiss_notice))
         .route("/local/restart-elevated", post(local::restart_elevated))
         .route("/local/quit", post(local::quit))
+        .route("/local/action", post(local::action))
         .route_layer(middleware::from_fn_with_state(
             ctx.clone(),
             local::guard_secret,
@@ -124,14 +153,27 @@ fn local_router(ctx: &ServerCtx) -> Router<ServerCtx> {
 /// อัปเดตรายการ IP ทุก 5 วินาที — เฉพาะตอนมีหน้าต่างเปิดอยู่ (ตอนอยู่ใน tray ไม่ตื่นเลย)
 async fn refresh_net_while_window_open(state: Arc<AppState>) {
     let mut open = state.subscribe_window_open();
+    // DHCP / ประเภทเครือข่าย / mDNS ช้ากว่า (PowerShell, resolver) → ตอนเปิดหน้าต่าง แล้วทุก 12 รอบ (~1 นาที)
+    let mut round: u32 = 0;
     loop {
         if !*open.borrow_and_update() {
+            round = 0;
             if open.changed().await.is_err() {
                 return;
             }
             continue;
         }
         state.set_net(netinfo::list_ipv4());
+        if round.is_multiple_of(12) {
+            let st = Arc::clone(&state);
+            // blocking pool ของ tokio — ไม่บล็อก server
+            tokio::task::spawn_blocking(move || {
+                st.set_net_flags(netinfo::probe_adapter_flags());
+                let ok = netinfo::probe_mdns(st.pc_name(), &st.net());
+                st.set_mdns_ok(ok);
+            });
+        }
+        round = round.wrapping_add(1);
         tokio::select! {
             _ = tokio::time::sleep(crate::config::NET_REFRESH_INTERVAL) => {}
             changed = open.changed() => if changed.is_err() { return },
@@ -139,24 +181,106 @@ async fn refresh_net_while_window_open(state: Arc<AppState>) {
     }
 }
 
-/// อนุญาตเฉพาะ IP private / loopback / VPN (เว้นแต่ `allow_public_ips`)
-async fn ip_filter(
-    State(ctx): State<ServerCtx>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if netinfo::is_allowed_source(addr.ip(), ctx.state.allow_public_ips()) {
-        next.run(req).await
-    } else {
-        (StatusCode::FORBIDDEN, "forbidden").into_response()
+/// หยุดรับคำสั่ง / ปิดคีย์บอร์ด → ทิ้งคำสั่งที่ค้างในคิวและปล่อยทุกปุ่มที่กดอยู่ทันที (S29)
+async fn release_on_pause(state: Arc<AppState>, input: InputQueue) {
+    let mut version = state.subscribe_version();
+    let mut last = (state.paused(), state.settings().allow_keyboard);
+    while version.changed().await.is_ok() {
+        let now = (state.paused(), state.settings().allow_keyboard);
+        if (now.0 && !last.0) || (!now.1 && last.1) {
+            input.release_everything();
+        }
+        last = now;
     }
 }
 
+/// ช่อง TCP connection หนึ่งช่อง (S9) — ถูกใส่ใน request extension ให้ WebSocket ถือต่อหลัง upgrade
+#[derive(Clone)]
+pub struct ConnPermit(#[allow(dead_code)] Arc<OwnedSemaphorePermit>);
+
 /// รัน server บน listener ที่ bind แล้ว (ใช้ทั้งในโปรแกรมจริงและ integration test)
-pub async fn serve(listener: TcpListener, ctx: ServerCtx) -> std::io::Result<()> {
-    let app = router(ctx).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app).await
+///
+/// - TCP connection พร้อมกันไม่เกิน [`HTTP_MAX_CONNECTIONS`] (รวม WebSocket) — เกิน → ปิดทันที
+/// - header ต้องมาครบภายใน [`HTTP_HEADER_TIMEOUT`], request ต้องเสร็จภายใน [`HTTP_REQUEST_TIMEOUT`]
+/// - ไม่ใช้ keep-alive (หน้าเว็บโหลดไม่กี่ไฟล์ — ไม่คุ้มกับ connection ที่ค้างเปล่าๆ)
+pub async fn serve(listener: TcpListener, mut ctx: ServerCtx) -> std::io::Result<()> {
+    ctx.port = listener.local_addr()?.port();
+    tokio::spawn(release_on_pause(Arc::clone(&ctx.state), ctx.input.clone()));
+    let app = router(ctx);
+    let slots = Arc::new(Semaphore::new(HTTP_MAX_CONNECTIONS));
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                // เช่น handle เต็มชั่วคราว — พักแล้วรับต่อ (ไม่ปิด server)
+                eprintln!("[server] accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let permit = ConnPermit(Arc::new(permit));
+        let app = app.clone();
+        let conn_permit = permit.clone();
+        let service =
+            hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                req.extensions_mut().insert(ConnectInfo(peer));
+                req.extensions_mut().insert(permit.clone());
+                let app = app.clone();
+                async move {
+                    let res =
+                        match tokio::time::timeout(HTTP_REQUEST_TIMEOUT, app.oneshot(req)).await {
+                            Ok(Ok(res)) => res,
+                            Ok(Err(never)) => match never {},
+                            Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+                        };
+                    Ok::<_, std::convert::Infallible>(res)
+                }
+            });
+        tokio::spawn(async move {
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HTTP_HEADER_TIMEOUT)
+                .keep_alive(false)
+                .max_buf_size(16 * 1024)
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades();
+            let _ = conn.await;
+            drop(conn_permit);
+        });
+    }
+}
+
+/// bind พอร์ตแบบ exclusive (S24: โปรแกรมอื่นแย่ง bind พอร์ตเดียวกันซ้อนไม่ได้)
+fn bind_exclusive(port: u16) -> std::io::Result<TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt,
+        };
+        let on: i32 = 1;
+        // SAFETY: socket ที่ยังเปิดอยู่ + ตัวชี้ไปค่า i32 ขนาดตามที่บอก
+        let rc = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&on as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    socket.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+    socket.listen(128)
 }
 
 /// bind พอร์ต — ถ้าพอร์ตถูกใช้อยู่ ลองใหม่เรื่อยๆ จนครบ `retry_for`
@@ -164,11 +288,8 @@ pub async fn serve(listener: TcpListener, ctx: ServerCtx) -> std::io::Result<()>
 async fn bind_with_retry(port: u16, retry_for: Duration) -> std::io::Result<TcpListener> {
     let started = Instant::now();
     loop {
-        match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await {
-            Err(e)
-                if e.kind() == std::io::ErrorKind::AddrInUse
-                    && started.elapsed() + BIND_RETRY_INTERVAL < retry_for =>
-            {
+        match bind_exclusive(port) {
+            Err(e) if is_addr_in_use(&e) && started.elapsed() + BIND_RETRY_INTERVAL < retry_for => {
                 tokio::time::sleep(BIND_RETRY_INTERVAL).await;
             }
             other => return other,
@@ -176,12 +297,17 @@ async fn bind_with_retry(port: u16, retry_for: Duration) -> std::io::Result<TcpL
     }
 }
 
+/// พอร์ตถูกใช้อยู่ (exclusive bind อาจได้ WSAEACCES แทน WSAEADDRINUSE)
+fn is_addr_in_use(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::AddrInUse || (cfg!(windows) && e.raw_os_error() == Some(10013))
+}
+
 async fn bind_and_serve(ctx: ServerCtx, retry_for: Duration) {
     let state = Arc::clone(&ctx.state);
     let port = state.port();
     let listener = match bind_with_retry(port, retry_for).await {
         Ok(l) => l,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+        Err(e) if is_addr_in_use(&e) => {
             state.set_status(ServerStatus::PortInUse { port });
             return;
         }
